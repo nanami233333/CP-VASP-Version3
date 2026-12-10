@@ -1,0 +1,29 @@
+Copyright 2013-2015 Kiran Mathew and Richard Hennig
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+----------------------------------------------------------------------
+Apache License 2.0 Section 4(b) Notice of Modifications:
+Modified in CP-VASP-Version3 for VASP 6.6.1 and Constant-Potential VASP
+(CP-VASP) compatibility:
+  1. Replaced removed VASP 5 M_sum_s calls with M_sum_1.
+  2. Enabled c2f_interface ERRFC binding automatically under -Dvasp6
+     as well as -Dsol_compat.
+  3. Migrated SOL_READER and SOL_INIT INCAR parsing from direct file
+     OPEN/RDATAB calls to VASP 6.6.1 reader_tags (PROCESS_INCAR /
+     INCAR_F) so all VASPsol tags work with UNUSED_INCAR_TAGS and HDF5
+     vaspin.h5/vaspout.h5 without SCF-time file I/O, and fixed
+     SIGMA_RC_K assignment outside #ifdef debugsol.
+  4. Added CP-VASP hooks in MODULE POT_K and MODULE solvation
+     (FERMISHIFT, FSOLV_CORR, Flash-Solvation force gate, and optional
+     double-precision plusorminus scaling factor in SOL_VCORRECTION).

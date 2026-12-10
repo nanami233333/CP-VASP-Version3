@@ -1,0 +1,70 @@
+--- mpi.F
++++ mpi.F
+@@ -3019,6 +3019,30 @@
+       END SUBROUTINE M_prodb_z
+ 
+ #endif // MPI_INPLACE
++
++! Subroutine for VASPsol - Added by D. Gaissmaier
++!----------------------------------------------------------------------
++!
++!> Global sum function for 1 scalar - required for VASPsol
++!
++!----------------------------------------------------------------------
++
++      SUBROUTINE M_sum_1(COMM, v1)
++      USE mpimy
++      IMPLICIT NONE
++
++      TYPE(communic) COMM
++      REAL(q) vec(1),v1
++
++      vec(1)=v1
++
++      CALL M_sumb_d(COMM, vec, 1)
++
++      v1=vec(1)
++
++      RETURN
++      END SUBROUTINE M_sum_1
++! End of VASPsol subroutine
+ 
+ !----------------------------------------------------------------------
+ !
+--- pot.F
++++ pot.F
+@@ -602,7 +602,15 @@
+ !-----------------------------------------------------------------------
+ ! add the dielectric corrections to CVTOT and the energy
+ !-----------------------------------------------------------------------
+-      CALL SOL_Vcorrection(INFO,T_INFO,LATT_CUR,P,WDES,GRIDC,CHTOT,CVTOT)
++      IF (LSOL) THEN
++GPACC !$ACC UPDATE SELF(CHTOT,CVTOT) IF(OFFLOAD_ON) WAIT(ACC_ASYNC_Q)
++GPOMP !$OMP TARGET UPDATE FROM(CHTOT,CVTOT) IF(OFFLOAD_ON)
++__GPU    CALL OFFLOAD_ON_PUSH(.FALSE.)
++         CALL SOL_Vcorrection(INFO,T_INFO,LATT_CUR,P,WDES,GRIDC,CHTOT,CVTOT)
++__GPU    CALL OFFLOAD_ON_POP
++GPACC !$ACC UPDATE DEVICE(CVTOT) __IF_ASYNC__
++GPOMP !$OMP TARGET UPDATE TO(CVTOT) IF(OFFLOAD_ON)
++      ENDIF
+ ! solvation__
+ !-----------------------------------------------------------------------
+ !  add local pseudopotential potential
+@@ -674,6 +682,17 @@
+ ! bexternal__
+       IF (LBEXTERNAL()) CALL BEXT_ADDV(CVTOT,GRIDC,SIZE(CVTOT,2))
+ ! bexternal__
++! solvation__
++! vaclevel (placed before #ifdef PLUGINS which overwrites CWORK)
++      IF (LSOL) THEN
++GPACC !$ACC UPDATE SELF(CWORK,CHTOT) IF(OFFLOAD_ON) WAIT(ACC_ASYNC_Q)
++GPOMP !$OMP TARGET UPDATE FROM(CWORK,CHTOT) IF(OFFLOAD_ON)
++__GPU    CALL OFFLOAD_ON_PUSH(.FALSE.)
++         CALL GET_FERMISHIFT(LATT_CUR, T_INFO, GRIDC, WDES, CWORK, CHTOT)
++__GPU    CALL OFFLOAD_ON_POP
++      ENDIF
++! vaclevel
++! solvation__
+ 
+ #ifdef PLUGINS
+ #ifndef NO_LOCAL_POTENTIAL

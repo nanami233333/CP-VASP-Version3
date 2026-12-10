@@ -1,0 +1,30 @@
+# General VASP parameters
+ISTART = 0
+ENCUT  = 400
+ISPIN  = 1
+ISMEAR = 1
+SIGMA  = 0.2
+ALGO   = Normal
+ISYM   = 0
+LREAL  = Auto
+LWAVE  = .FALSE.
+LCHARG = .FALSE.
+
+NSW    = 200
+NELM   = 120
+IBRION = 2
+EDIFFG = -0.01
+EDIFF  = 1E-6
+
+# VASPsol Implicit Electrolyte Model (1 M aqueous solution, Debye length ~3.0 A)
+LSOL       = .TRUE.
+EB_K       = 78.4
+LAMBDA_D_K = 3.0
+TAU        = 0.0
+
+# CP-VASP Parameters (Single-SCF per ionic step constant-potential relaxation)
+LCEP          = .TRUE.
+NESCHEME      = 2
+CAP_MAX       = 2.0
+TARGETMU      = -4.57
+FERMICONVERGE = 0.01
