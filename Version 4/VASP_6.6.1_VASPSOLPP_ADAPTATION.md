@@ -8,10 +8,10 @@ This document details the engineering adaptations and bug fixes in `Version 4/` 
 
 Upstream VASPsol++ (`patches/vaspsol++_VASP6.5.1.patch` and `src/solvation.F`) targets older CPU-only / Intel-compiler / VTST-patched VASP trees and cannot compile or run safely across all VASP 6.6.1 targets (`vasp_std`, `vasp_gam`, `vasp_ncl`, `-DVASP_HDF5`, `-DPLUGINS`, OpenACC, OpenMP Target) without the following 8 fixes implemented in `Version 4/`:
 
-### 1.1 `vasp_ncl` Heap Buffer Overflow on `DENCOR -> RWORK` in `SOL_VCORRECTION`
+### 1.1 `vasp_ncl` Heap Buffer Overflow & `UNPACK_C2R` Export Fix in `SOL_VCORRECTION`
 - In VASP's `symbol.inc`, `vasp_std` and `vasp_gam` define `-DNGZhalf` / `-DNGXhalf` (`#define realmode`, where `RGRID` is `REAL(q)` and `DIMREAL(MPLWV) = 2*MPLWV`), whereas `vasp_ncl` compiles under `#ifndef realmode`, where `RGRID` is `COMPLEX(q)` (`16 * MPLWV` bytes) and `DIMREAL(MPLWV) = MPLWV`.
 - Upstream `SOL_VCORRECTION` allocated `REAL(q) :: RWORK(DIMREAL(GRIDC%MPLWV))` (`8 * MPLWV` bytes in `vasp_ncl`) and called `CALL RL_ADD(DENCOR(1), 1.0_q, DENCOR(1), 0.0_q, RWORK(1), GRIDC)`, writing `COMPLEX(q)` elements (`16 * GRIDC%RL%NP` bytes) past the end of `RWORK` and corrupting the heap in `vasp_ncl`.
-- **Fix**: Under `#ifdef realmode` (`vasp_std`, `vasp_gam`), `RL_ADD` copies directly into `RWORK`; under `#else` (`vasp_ncl`), `RL_ADD` copies `DENCOR` into `COMPLEX(q) :: CWORK(GRIDC%MPLWV)` and unpacks the real part safely into `RWORK` via `CALL UNPACK_C2R(CWORK, RWORK)`. Work arrays (`n_val, n_e, phi_sol, CWORK, RWORK`) are also explicitly deallocated on exit.
+- **Fix**: Under `#ifdef realmode` (`vasp_std`, `vasp_gam`), `RL_ADD` copies directly into `RWORK`; under `#else` (`vasp_ncl`), `RL_ADD` copies `DENCOR` into `COMPLEX(q) :: CWORK(GRIDC%MPLWV)` and unpacks the real part safely into `RWORK` via `CALL UNPACK_C2R(CWORK, RWORK)`, with `PACK_R2C` and `UNPACK_C2R` exported `PUBLIC` from `MODULE solvation_grid`. Work arrays (`n_val, n_e, phi_sol, CWORK, RWORK`) are also explicitly deallocated on exit.
 
 ### 1.2 `vasp_std` & `vasp_gam` (`#ifdef realmode`) Compile Error in `WRITE_TO_FILE_RL`
 - `MODULE solvation_grid` imports `USE fileio, ONLY : OUTPOT`, bringing an explicit Fortran module interface `OUTPOT(GRIDC, IU, LLONG, CVTOT)` where `CVTOT` is `RGRID` (`REAL(q)` in `vasp_std` and `vasp_gam`, `COMPLEX(q)` in `vasp_ncl`).

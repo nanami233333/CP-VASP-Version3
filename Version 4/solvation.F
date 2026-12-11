@@ -17,8 +17,8 @@
 !
 ! Apache-2.0 Section 4(b) Notice of Modifications for VASP 6.6.1 & CP-VASP:
 !   - Fixed RGRID DENCOR -> RWORK heap buffer overflow in complex builds
-!     (vasp_std, vasp_ncl) inside SOL_VCORRECTION.
-!   - Fixed vasp_gam (#ifdef realmode) OUTPOT RGRID interface in WRITE_TO_FILE_RL.
+!     (vasp_ncl, #ifndef realmode) inside SOL_VCORRECTION.
+!   - Fixed vasp_std / vasp_gam (#ifdef realmode) OUTPOT RGRID interface.
 !   - Migrated SOL_READER, LPCM_READER, and NLPCM_READER to VASP 6.6.1
 !     reader_tags (PROCESS_INCAR / INCAR_F / HDF5 / UNUSED_INCAR_TAGS) and
 !     fixed capacitance_init REAL(q) parsing.
@@ -76,7 +76,7 @@ MODULE solvation_grid
  PUBLIC :: MINIMIZE_L, L_op, L0_op, L0_inv_op
  PUBLIC :: F_soft_sphere, F_gaussian, F_exp
  PUBLIC :: D_PROD_RC, SUM_GRID_RC, SUM_GRID_RL, MAX_GRID_RL, FFT3D_RC2RL, FFT3D_RL2RC, AVG_GRID_RC
- PUBLIC :: GET_G0, SET_G0
+ PUBLIC :: GET_G0, SET_G0, PACK_R2C, UNPACK_C2R
  PUBLIC :: WRITE_TO_FILE_RC, WRITE_TO_FILE_RL
  PUBLIC :: GSQU, R, debug_tmp
 

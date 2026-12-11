@@ -19,10 +19,11 @@ Adapted from upstream open-source VASPsol++ (https://github.com/VASPsol/VASPsol 
 https://gitlab.com/cplaisance/vaspsol_pp.git) for VASP 6.6.1 and Constant-Potential
 VASP (CP-VASP) compatibility:
   1. Fixed heap buffer overflow on RWORK in SOL_VCORRECTION when unpacking RGRID
-     DENCOR in complex builds (vasp_std, vasp_ncl) by routing RL_ADD through
-     COMPLEX(q) CWORK + UNPACK_C2R under #ifndef realmode.
-  2. Fixed vasp_gam (#ifdef realmode) explicit-interface compilation error in
-     WRITE_TO_FILE_RL when calling MODULE fileio::OUTPOT with RGRID argument.
+     DENCOR in complex builds (vasp_ncl, #ifndef realmode) by routing RL_ADD
+     through COMPLEX(q) CWORK + UNPACK_C2R and exporting PACK_R2C / UNPACK_C2R
+     PUBLIC from MODULE solvation_grid.
+  2. Fixed vasp_std / vasp_gam (#ifdef realmode) explicit-interface compilation
+     error in WRITE_TO_FILE_RL when calling MODULE fileio::OUTPOT with RGRID.
   3. Migrated SOL_READER, LPCM_READER, and NLPCM_READER INCAR parsing from raw
      OPEN/RDATAB calls to VASP 6.6.1 reader_tags (OPEN_INCAR_IF_FOUND /
      PROCESS_INCAR / CLOSE_INCAR_IF_FOUND) for full IN-MEMORY INCAR_F,

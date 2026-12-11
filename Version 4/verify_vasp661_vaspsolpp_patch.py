@@ -185,6 +185,60 @@ def verify_objects(src_dir: Path) -> None:
     )
 
 
+def verify_solvation_module_visibility(solv_text: str, label: str) -> None:
+    """Verify no module in solvation.F calls or references a non-PUBLIC procedure of another module."""
+    mod_blocks = re.split(r"(?im)^(?=\s*MODULE\s+\w+)", solv_text)
+    modules: dict[str, dict[str, set[str] | str]] = {}
+    for blk in mod_blocks:
+        m = re.match(r"(?im)^\s*MODULE\s+(\w+)\b", blk)
+        if not m or m.group(1).upper() == "PROCEDURE":
+            continue
+        mname = m.group(1).upper()
+        has_private = re.search(r"(?im)^\s*PRIVATE\s*$", blk) is not None
+        publics: set[str] = set()
+        for pm in re.finditer(r"(?im)^\s*PUBLIC\s*::\s*(.+)$", blk):
+            for sym in pm.group(1).split(","):
+                s = strip_fortran_comment(sym).strip().upper()
+                if s:
+                    publics.add(s)
+        defs: set[str] = set()
+        for dm in re.finditer(
+            r"(?im)^\s*(?:PURE\s+|ELEMENTAL\s+|RECURSIVE\s+)*"
+            r"(?:REAL\(q\)\s+|LOGICAL\s+|INTEGER\s+|COMPLEX\(q\)\s+)*"
+            r"(?:SUBROUTINE|FUNCTION)\s+(\w+)\b",
+            blk,
+        ):
+            defs.add(dm.group(1).upper())
+        for im in re.finditer(r"(?im)^\s*INTERFACE\s+(\w+)\b", blk):
+            defs.add(im.group(1).upper())
+        clean_code = "\n".join(strip_fortran_comment(line) for line in blk.splitlines() if not line.lstrip().startswith("#"))
+        modules[mname] = {
+            "publics": publics if has_private else defs,
+            "defs": defs,
+            "code": clean_code,
+        }
+
+    assert "SOLVATION_GRID" in modules and "SOLVATION" in modules, f"[{label}] Missing core modules in solvation.F"
+    assert "UNPACK_C2R" in modules["SOLVATION_GRID"]["publics"], (
+        f"[{label}] MODULE solvation_grid must export PUBLIC :: UNPACK_C2R for vasp_ncl linking!"
+    )
+    assert "PACK_R2C" in modules["SOLVATION_GRID"]["publics"], (
+        f"[{label}] MODULE solvation_grid must export PUBLIC :: PACK_R2C!"
+    )
+
+    for mname, info in modules.items():
+        priv_defs = set(info["defs"]) - set(info["publics"])
+        for other_m, oinfo in modules.items():
+            if other_m == mname:
+                continue
+            for priv in sorted(priv_defs):
+                if priv in oinfo["defs"]:
+                    continue
+                assert re.search(rf"(?i)\b{re.escape(priv)}\b", str(oinfo["code"])) is None, (
+                    f"[{label}] Cross-module reference in MODULE {other_m} to PRIVATE symbol {mname}::{priv}!"
+                )
+
+
 def verify_raw_sources(src_dir: Path, vaspsolpp_only: bool) -> None:
     rejs = list(src_dir.glob("*.rej"))
     assert not rejs, f"Found unexpected .rej files: {rejs}"
@@ -209,6 +263,7 @@ def verify_raw_sources(src_dir: Path, vaspsolpp_only: bool) -> None:
     assert "CALL OUTPOT(GRIDC, IU, .TRUE., RWORK)" in solv, "vasp_gam realmode OUTPOT fix missing in solvation.F"
     assert "IF (LRESET .OR. rms_SCF <= 0._q)" in solv, "SET_RMS_SCF LRESET reset missing in solvation.F"
     assert solv.count("USE reader_tags") == 3, "Expected SOL_READER, LPCM_READER, and NLPCM_READER to use reader_tags"
+    verify_solvation_module_visibility(solv, "raw")
 
     # 2. All 11 Ediel_sol -> Ecorr_sol files + EIFOR_SOL removal
     ecorr_files = [
@@ -376,9 +431,11 @@ def check_block_balance_and_macros(filename: str, f90_text: str, config_name: st
 
     # Verify realmode (std, gam, acc_offload, omp_offload, serial) vs complexmode (ncl_full) in solvation.F
     if filename == "solvation.F":
+        verify_solvation_module_visibility(f90_text, config_name)
         if config_name == "ncl_full":
             assert "CALL OUTPOT(GRIDC, IU, .TRUE., CWORK)" in f90_text
             assert "CALL RL_ADD(DENCOR(1), 1.0_q, DENCOR(1), 0.0_q, CWORK(1), GRIDC)" in f90_text
+            assert "CALL UNPACK_C2R(CWORK, RWORK)" in f90_text
         else:
             assert "CALL OUTPOT(GRIDC, IU, .TRUE., RWORK)" in f90_text
             assert "CALL RL_ADD(DENCOR(1), 1.0_q, DENCOR(1), 0.0_q, RWORK(1), GRIDC)" in f90_text

@@ -750,7 +750,7 @@
  
   SAVE
  
-@@ -1454,6 +1454,10 @@
+@@ -1457,6 +1457,10 @@
   LWRITE = .TRUE.
  END SUBROUTINE SET_SOL_WRITE_LPCM
  
@@ -761,7 +761,7 @@
  
  END MODULE solvation_lpcm
  
-@@ -1479,7 +1483,7 @@
+@@ -1482,7 +1486,7 @@
   PRIVATE
  
   PUBLIC :: NLPCM_solver, SET_SOL_WRITE_NLPCM, qion_max
@@ -770,7 +770,7 @@
  
   SAVE
  
-@@ -2829,6 +2833,10 @@
+@@ -2834,6 +2838,10 @@
   LWRITE = .TRUE.
  END SUBROUTINE SET_SOL_WRITE_NLPCM
  
@@ -781,7 +781,7 @@
  
  END MODULE solvation_nlpcm
  
-@@ -2875,6 +2883,8 @@
+@@ -2880,6 +2888,8 @@
   PUBLIC :: SOL_READER, SOL_INIT, SOL_WRITER, XML_WRITE_SOL, LDO_SOL
   PUBLIC :: SOL_VCORRECTION, SET_RMS_SCF, SET_SOL_WRITE, update_NELECT, check_EFERMI, L_const_pot
   PUBLIC :: Ecorr_sol, V_corr, n_solv
@@ -790,7 +790,7 @@
  
   SAVE
  
-@@ -3385,6 +3395,54 @@
+@@ -3390,6 +3400,54 @@
  END SUBROUTINE SET_SOL_WRITE
  
  

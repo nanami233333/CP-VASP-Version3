@@ -69,8 +69,8 @@ $$\left.\frac{\partial \text{TOTEN}}{\partial N_e}\right|_{\mathbf{R}} = E_{\mat
 
 ## 2. Core VASP 6.6.1 & VASPsol++ Porting Fixes (Inherited & Verified from Version 4)
 
-1. **`vasp_ncl` (`#ifndef realmode`) Heap Buffer Overflow Fix in `SOL_VCORRECTION`**:
-   - In `symbol.inc`, `vasp_std` and `vasp_gam` define `#define realmode` (`RGRID` is `REAL(q)`), whereas `vasp_ncl` compiles under `#ifndef realmode` (`RGRID` is `COMPLEX(q)` while `RWORK(DIMREAL(GRIDC%MPLWV))` holds only `MPLWV` `REAL(q)` elements). `SOL_VCORRECTION` copies `DENCOR` directly into `RWORK` under `#ifdef realmode` (`vasp_std`/`vasp_gam`) and safely routes `DENCOR -> COMPLEX(q) CWORK -> UNPACK_C2R(CWORK, RWORK)` under `#else` (`vasp_ncl`).
+1. **`vasp_ncl` (`#ifndef realmode`) Heap Buffer Overflow & `UNPACK_C2R` Symbol Export Fix**:
+   - In `symbol.inc`, `vasp_std` and `vasp_gam` define `#define realmode` (`RGRID` is `REAL(q)`), whereas `vasp_ncl` compiles under `#ifndef realmode` (`RGRID` is `COMPLEX(q)` while `RWORK(DIMREAL(GRIDC%MPLWV))` holds only `MPLWV` `REAL(q)` elements). `SOL_VCORRECTION` copies `DENCOR` directly into `RWORK` under `#ifdef realmode` (`vasp_std`/`vasp_gam`) and safely routes `DENCOR -> COMPLEX(q) CWORK -> UNPACK_C2R(CWORK, RWORK)` under `#else` (`vasp_ncl`), with `PACK_R2C` and `UNPACK_C2R` explicitly exported `PUBLIC` from `MODULE solvation_grid` so `vasp_ncl` links cleanly without falling back to an unresolved external `unpack_c2r_` symbol.
 2. **`vasp_std` / `vasp_gam` (`#ifdef realmode`) `OUTPOT` Interface Fix in `WRITE_TO_FILE_RL`**:
    - Passes `RWORK` directly to `MODULE fileio::OUTPOT(GRIDC, IU, .TRUE., RWORK)` under `#ifdef realmode` (`vasp_std`/`vasp_gam`) and `CWORK` via `PACK_R2C` under `#else` (`vasp_ncl`).
 3. **`src/.objects` Dependency Order for `-DVASP_HDF5`**:
