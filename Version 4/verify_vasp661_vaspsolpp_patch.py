@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Static Interface, Module Dependency & C-Preprocessor Verifier for
-VASP 6.6.1 + VASPsol + CP-VASP.
+Static Interface, Module Dependency, GPU Offload & C-Preprocessor Verifier for
+CP-VASP Version 4 (VASP 6.6.1 + VASPsol++ + CP-VASP v2/v1).
 
 Usage:
-    python verify_vasp661_patch.py /path/to/vasp.6.6.1/src [--run-cpp] [--wsl-cpp]
+    python verify_vasp661_vaspsolpp_patch.py /path/to/vasp.6.6.1/src [--run-cpp] [--wsl-cpp] [--vaspsolpp-only]
 """
 
 from __future__ import annotations
@@ -143,16 +143,25 @@ def parse_objects_order(objects_path: Path) -> list[str]:
 
 def verify_objects(src_dir: Path) -> None:
     objs = parse_objects_order(src_dir / ".objects")
-    assert "solvation.o" in objs, "solvation.o missing from SOURCE in .objects"
+    assert objs.count("solvation.o") == 1, f"Expected solvation.o exactly once in .objects, found {objs.count('solvation.o')}"
     solv_i = objs.index("solvation.o")
 
-    must_precede = ["c2f_interface.o", "tutor.o", "mpi.o", "incar_reader.o", "reader_base.o"]
+    must_precede = [
+        "c2f_interface.o",
+        "tutor.o",
+        "mpi.o",
+        "incar_reader.o",
+        "reader_base.o",
+        "vhdf5.o",
+        "fileio.o",
+    ]
     for dep in must_precede:
         assert dep in objs, f"{dep} missing from SOURCE in .objects"
         dep_i = objs.index(dep)
         assert dep_i < solv_i, f"Dependency order violation: {dep} ({dep_i}) must precede solvation.o ({solv_i})"
 
     must_follow = [
+        "bandgap_tools.o",
         "pot.o",
         "electron.o",
         "electron_all.o",
@@ -169,50 +178,106 @@ def verify_objects(src_dir: Path) -> None:
         if consumer in objs:
             con_i = objs.index(consumer)
             assert solv_i < con_i, f"Dependency order violation: solvation.o ({solv_i}) must precede {consumer} ({con_i})"
-    print(f"[OK] .objects dependency order verified (solvation.o index={solv_i} < pot.o index={objs.index('pot.o')}).")
+    print(
+        f"[OK] .objects dependency order verified "
+        f"(vhdf5.o={objs.index('vhdf5.o')} < fileio.o={objs.index('fileio.o')} "
+        f"< solvation.o={solv_i} < pot.o={objs.index('pot.o')})."
+    )
 
 
-def verify_raw_sources(src_dir: Path) -> None:
+def verify_raw_sources(src_dir: Path, vaspsolpp_only: bool) -> None:
     rejs = list(src_dir.glob("*.rej"))
     assert not rejs, f"Found unexpected .rej files: {rejs}"
 
     solv = (src_dir / "solvation.F").read_text(encoding="utf-8", errors="replace")
     pot = (src_dir / "pot.F").read_text(encoding="utf-8", errors="replace")
-    mpi = (src_dir / "mpi.F").read_text(encoding="utf-8", errors="replace")
+    elec = (src_dir / "electron.F").read_text(encoding="utf-8", errors="replace")
+    frc = (src_dir / "force.F").read_text(encoding="utf-8", errors="replace")
     reader = (src_dir / "reader.F").read_text(encoding="utf-8", errors="replace")
     main = (src_dir / "main.F").read_text(encoding="utf-8", errors="replace")
 
-    # solvation.F checks
-    assert "MODULE POT_LPCM_K" in solv
-    assert "MODULE POT_K" in solv
-    assert "MODULE solvation" in solv
-    for forbidden in ["M_sum_s(", "CALL RDATAB(", "FILE='INCAR'"]:
-        for line in solv.splitlines():
-            code = strip_fortran_comment(line)
-            assert forbidden not in code, f"Legacy construct '{forbidden}' still active in solvation.F: {line}"
-    assert "USE reader_tags" in solv
-    assert "FERMISHIFT" in solv and "FSOLV_CORR" in solv
-    assert "OPTIONAL :: plusorminus" in solv
+    # 1. solvation.F critical audits
+    for mod in ["MODULE solvation_grid", "MODULE solvation_lpcm", "MODULE solvation_nlpcm", "MODULE solvation"]:
+        assert mod in solv, f"Missing {mod} in solvation.F"
+    for line in solv.splitlines():
+        code = strip_fortran_comment(line)
+        for forbidden in ["IFCORE", "CALL RDATAB(", "FILE='INCAR'", "TRACEBACKQQ"]:
+            assert forbidden not in code, f"Non-portable construct '{forbidden}' active in solvation.F: {line}"
+        assert not re.match(r"^\s*STOP\s*$", code), f"Bare STOP statement still active in solvation.F: {line}"
+    assert re.search(r"^\s*#\s*define\s+debugsol\b", solv, re.M) is None, "Default #define debugsol must be disabled in solvation.F"
+    assert "CALL UNPACK_C2R(CWORK, RWORK)" in solv, "DENCOR complex RGRID -> RWORK overflow fix missing in solvation.F"
+    assert "CALL OUTPOT(GRIDC, IU, .TRUE., RWORK)" in solv, "vasp_gam realmode OUTPOT fix missing in solvation.F"
+    assert "IF (LRESET .OR. rms_SCF <= 0._q)" in solv, "SET_RMS_SCF LRESET reset missing in solvation.F"
+    assert solv.count("USE reader_tags") == 3, "Expected SOL_READER, LPCM_READER, and NLPCM_READER to use reader_tags"
 
-    # mpi.F checks
-    assert "SUBROUTINE M_sum_1(COMM, v1)" in mpi
+    # 2. All 11 Ediel_sol -> Ecorr_sol files + EIFOR_SOL removal
+    ecorr_files = [
+        "electron.F",
+        "electron_OEP.F",
+        "electron_all.F",
+        "electron_lhf.F",
+        "elinear_response.F",
+        "force.F",
+        "ilinear_response.F",
+        "linear_response.F",
+        "rot.F",
+        "subrot_scf.F",
+        "main.F",
+    ]
+    for fn in ecorr_files:
+        txt = (src_dir / fn).read_text(encoding="utf-8", errors="replace")
+        assert "Ediel_sol" not in txt, f"Stale Ediel_sol remaining in {fn}"
+        assert "Ecorr_sol" in txt, f"Missing Ecorr_sol in {fn}"
+    assert "Ecorr_sol+E%ESCPC+E%EPLUGINS" in elec, "VASP 6.6.1 E%ESCPC+E%EPLUGINS lost in electron.F!"
+    assert "CALL SET_RMS_SCF(CHTOT,CHTOTL,MIX%LRESET)" in elec
+    assert "EIFOR_SOL" not in frc, "Stale EIFOR_SOL remaining in force.F"
 
-    # pot.F checks: GET_FERMISHIFT must precede second #ifdef PLUGINS block that clobbers CWORK
-    fermishift_pos = pot.index("CALL GET_FERMISHIFT(LATT_CUR, T_INFO, GRIDC, WDES, CWORK, CHTOT)")
-    clobber_pos = pot.index("CALL RL_ADD(TOTAL_CHARGE_DENSITY, 1.0_q, TOTAL_CHARGE_DENSITY, 0.0_q, CWORK, GRIDC)")
-    pot_flip_pos = pot.index("CALL POT_FLIP(CVTOT, GRIDC,WDES%NCDIJ )")
-    assert fermishift_pos < clobber_pos < pot_flip_pos, (
-        "CRITICAL: GET_FERMISHIFT in pot.F must execute BEFORE #ifdef PLUGINS overwrites CWORK!"
-    )
-    assert "OFFLOAD_ON_PUSH(.FALSE.)" in pot
+    # 3. GPU offload safety in pot.F and force.F
+    assert "ALLOCATE(CWORK1(MWORK1),CWORK(GRIDC%MPLWV,WDES%NCDIJ),CVHAR(GRIDC%MPLWV))" in pot
+    assert "ENTER DATA CREATE(CWORK,CWORK1,CVHAR)" in pot
+    assert "EXIT DATA DELETE(CTMP,CWORK1,CWORK,CVHAR)" in pot
+    assert "DEALLOCATE(CWORK1,CWORK,CVHAR)" in pot
+    assert "CALL SOL_VCORRECTION(CHTOT, DENCOR, CVHAR)" in pot
 
-    # main.F & reader.F checks
-    for tag in ["TARGETMU", "INIT_ECHANGE", "ECHANGE_MAX", "CAP_MAX", "FERMICONVERGE", "LCEP", "NEADJUST", "NESCHEME", "PN", "MN"]:
-        assert f"'{tag}'" in reader, f"INCAR tag '{tag}' missing from PROCESS_INCAR in reader.F"
-    assert "USE POT_K, ONLY: FERMISHIFT, FSOLV_CORR" in main
-    assert "CNNE = SUM(T_INFO%NITYP(1:T_INFO%NTYP)*P(1:T_INFO%NTYP)%ZVALF*T_INFO%VCA(1:T_INFO%NTYP))" in main
+    assert "ALLOCATE(CHGWORK(GRIDC%MPLWV,WDES%NCDIJ))" in frc
+    assert "ENTER DATA CREATE(CHGWORK)" in frc
+    assert "EXIT DATA DELETE(CHGWORK)" in frc
+    assert "DEALLOCATE(CHGWORK)" in frc
+    assert "CALL TRUNCATE_FORLOC(GRIDC,P,T_INFO,LATT_CUR,HAMILTONIAN%COULOMB_POT,CHGWORK(:,1),CSTRF,EIFOR)" in frc
+    assert "CALL FORLOC(GRIDC,P,T_INFO,LATT_CUR, CHGWORK,EIFOR)" in frc
 
-    print("[OK] Raw source audit passed (no legacy RDATAB/M_sum_s, GET_FERMISHIFT precedes PLUGINS CWORK overwrite, GPU offload sync present).")
+    # 4. Non-VTST main.F checks + CP-VASP checks
+    assert "L_chain_opt_step" not in main, "VTST-only L_chain_opt_step must not appear in stock VASP 6.6.1 main.F"
+    assert "CALL SOL_READER(IO)" in main
+    assert "CALL SOL_INIT(GRIDC, LATT_CUR, T_INFO, P, IO, INFO)" in main
+    assert "CALL SET_SOL_WRITE" in main
+
+    if not vaspsolpp_only:
+        for helper in ["SOL_SET_ACTIVE", "SOL_DISABLE_CONST_POT", "SOL_IS_ENABLED", "SOL_HAS_IONS"]:
+            assert helper in solv and helper in main, f"CP-VASP helper {helper} missing from solvation.F or main.F"
+        expected_tags = [
+            "TARGETMU",
+            "INIT_ECHANGE",
+            "ECHANGE_MAX",
+            "CAP_MAX",
+            "FERMICONVERGE",
+            "LCEP",
+            "LSOLOFF",
+            "NEADJUST",
+            "NESCHEME",
+            "MNE",
+            "MN",
+            "VNE",
+            "PN",
+            "T_ETA",
+            "M_ETA",
+            "ETA_LENGTH",
+        ]
+        for tag in expected_tags:
+            assert f"'{tag}'" in reader, f"INCAR tag '{tag}' missing from PROCESS_INCAR in reader.F"
+        assert "CNNE = SUM(T_INFO%NITYP(1:T_INFO%NTYP)*P(1:T_INFO%NTYP)%ZVALF*T_INFO%VCA(1:T_INFO%NTYP))" in main
+
+    print("[OK] Raw source audit passed across all 15 Version 4 files (RGRID realmode fixes, Ecorr_sol, GPU offload symmetry, CP-VASP v2/v1 engine).")
 
 
 def to_wsl_path(win_path: Path) -> str:
@@ -260,8 +325,8 @@ def run_cpp_file(src_dir: Path, filename: str, cpp_flags: list[str], use_wsl: bo
         out_path.unlink(missing_ok=True)
 
 
-def check_block_balance_and_macros(filename: str, f90_text: str, config_name: str) -> None:
-    unexpanded = ["GPACC", "GPOMP", "__GPU", "__CPU", "CALLMPI(", "io_begin", "io_end"]
+def check_block_balance_and_macros(filename: str, f90_text: str, config_name: str, vaspsolpp_only: bool) -> None:
+    unexpanded = ["GPACC", "GPOMP", "__GPU", "__CPU", "CALLMPI(", "io_begin", "io_end", "dsol_io", "sol_io"]
     push_cnt = 0
     pop_cnt = 0
     if_depth = 0
@@ -286,9 +351,7 @@ def check_block_balance_and_macros(filename: str, f90_text: str, config_name: st
         if re.search(r"\bCALL\s+OFFLOAD_ON_POP\b", u):
             pop_cnt += 1
 
-        # Strip leading numeric label
         u_nolbl = re.sub(r"^\d+\s+", "", u).strip()
-        # Strip optional construct name "name: DO" or "name: IF"
         u_noname = re.sub(r"^[A-Z_][A-Z0-9_]*\s*:\s*", "", u_nolbl)
 
         if re.match(r"^IF\s*\(.*\)\s*THEN$", u_noname):
@@ -307,18 +370,27 @@ def check_block_balance_and_macros(filename: str, f90_text: str, config_name: st
     assert do_depth == 0, f"[{config_name}] Unbalanced DO/ENDDO depth={do_depth} in {filename}"
     assert push_cnt == pop_cnt, f"[{config_name}] Unbalanced OFFLOAD_ON_PUSH ({push_cnt}) vs POP ({pop_cnt}) in {filename}"
 
-    if filename == "main.F":
+    if filename == "main.F" and not vaspsolpp_only:
         for req_lbl in ("2981", "1111", "1112"):
             assert req_lbl in labels_defined, f"[{config_name}] Missing FORMAT label {req_lbl} in main.F"
 
+    # Verify realmode (std, gam, acc_offload, omp_offload, serial) vs complexmode (ncl_full) in solvation.F
+    if filename == "solvation.F":
+        if config_name == "ncl_full":
+            assert "CALL OUTPOT(GRIDC, IU, .TRUE., CWORK)" in f90_text
+            assert "CALL RL_ADD(DENCOR(1), 1.0_q, DENCOR(1), 0.0_q, CWORK(1), GRIDC)" in f90_text
+        else:
+            assert "CALL OUTPOT(GRIDC, IU, .TRUE., RWORK)" in f90_text
+            assert "CALL RL_ADD(DENCOR(1), 1.0_q, DENCOR(1), 0.0_q, RWORK(1), GRIDC)" in f90_text
 
-def check_cross_file_interfaces(f90_map: dict[str, str], config_name: str) -> None:
+
+def check_cross_file_interfaces(f90_map: dict[str, str], config_name: str, vaspsolpp_only: bool) -> None:
     main_stmts = join_continuations(f90_map["main.F"])
     reader_stmts = join_continuations(f90_map["reader.F"])
     pot_stmts = join_continuations(f90_map["pot.F"])
-    solv_stmts = join_continuations(f90_map["solvation.F"])
+    elec_stmts = join_continuations(f90_map["electron.F"])
 
-    # 1. Match CALL READER in main.F vs SUBROUTINE READER in reader.F
+    # 1. READER interface
     call_reader_args = None
     for s in main_stmts:
         res = extract_paren_call(s, r"^\s*CALL\s+READER\b")
@@ -337,36 +409,42 @@ def check_cross_file_interfaces(f90_map: dict[str, str], config_name: str) -> No
         f"[{config_name}] READER argument count mismatch: main.F passes {len(call_reader_args)}, "
         f"reader.F expects {len(sub_reader_args)}"
     )
-    expected_cpm_tail = [
-        "TARGETMU",
-        "INIT_ECHANGE",
-        "ECHANGE_MAX",
-        "CAP_MAX",
-        "NEADJUST",
-        "NESCHEME",
-        "FERMICONVERGE",
-        "LCEP",
-        "PN",
-        "MN",
-    ]
-    assert [a.upper() for a in call_reader_args[-10:]] == expected_cpm_tail
-    assert [a.upper() for a in sub_reader_args[-10:]] == expected_cpm_tail
+    if not vaspsolpp_only:
+        expected_cpm_tail = [
+            "TARGETMU",
+            "INIT_ECHANGE",
+            "ECHANGE_MAX",
+            "CAP_MAX",
+            "NEADJUST",
+            "NESCHEME",
+            "FERMICONVERGE",
+            "LCEP",
+            "LSOLOFF",
+            "VNE",
+            "MNE",
+            "T_ETA",
+            "M_ETA",
+            "ETA_LENGTH",
+        ]
+        assert [a.upper() for a in call_reader_args[-14:]] == expected_cpm_tail
+        assert [a.upper() for a in sub_reader_args[-14:]] == expected_cpm_tail
 
-    # 2. Match SOL_VCORRECTION calls (8 or 9 arguments)
-    for fname, stmts in [("pot.F", pot_stmts), ("main.F", main_stmts)]:
-        for s in stmts:
-            args = extract_paren_call(s, r"\bCALL\s+SOL_VCORRECTION\b")
-            if args is not None:
-                assert len(args) in (8, 9), f"[{config_name}] Invalid SOL_VCORRECTION arg count {len(args)} in {fname}: {s}"
+    # 2. VASPsol++ interfaces across main.F, pot.F, electron.F
+    sol_reader_calls = [extract_paren_call(s, r"\bCALL\s+SOL_READER\b") for s in main_stmts]
+    sol_reader_calls = [c for c in sol_reader_calls if c is not None]
+    assert len(sol_reader_calls) == 1 and len(sol_reader_calls[0]) == 1, f"[{config_name}] SOL_READER must take 1 arg (IO): {sol_reader_calls}"
 
-    # 3. Match GET_FERMISHIFT call (6 arguments)
-    gf_calls = [extract_paren_call(s, r"\bCALL\s+GET_FERMISHIFT\b") for s in pot_stmts]
-    gf_calls = [c for c in gf_calls if c is not None]
-    assert len(gf_calls) == 1 and len(gf_calls[0]) == 6, f"[{config_name}] Invalid GET_FERMISHIFT call in pot.F: {gf_calls}"
+    sol_init_calls = [extract_paren_call(s, r"\bCALL\s+SOL_INIT\b") for s in main_stmts]
+    sol_init_calls = [c for c in sol_init_calls if c is not None]
+    assert len(sol_init_calls) == 1 and len(sol_init_calls[0]) == 6, f"[{config_name}] SOL_INIT must take 6 args: {sol_init_calls}"
 
-    # 4. Verify ERRFC comes from c2f_interface in solvation.F whenever -Dvasp6 or -Dsol_compat is set
-    has_c2f_errfc = any(re.search(r"^USE\s+C2F_INTERFACE\s*,\s*ONLY\s*:\s*ERRFC\b", s, re.I) for s in solv_stmts)
-    assert has_c2f_errfc, f"[{config_name}] ERRFC not bound via USE c2f_interface in solvation.F!"
+    vcorr_calls = [extract_paren_call(s, r"\bCALL\s+SOL_VCORRECTION\b") for s in pot_stmts]
+    vcorr_calls = [c for c in vcorr_calls if c is not None]
+    assert len(vcorr_calls) == 1 and len(vcorr_calls[0]) == 3, f"[{config_name}] SOL_VCORRECTION in pot.F must take 3 args (CHTOT, DENCOR, CVHAR): {vcorr_calls}"
+
+    rms_calls = [extract_paren_call(s, r"\bCALL\s+SET_RMS_SCF\b") for s in elec_stmts]
+    rms_calls = [c for c in rms_calls if c is not None]
+    assert len(rms_calls) == 1 and len(rms_calls[0]) == 3, f"[{config_name}] SET_RMS_SCF in electron.F must take 3 args: {rms_calls}"
 
 
 def main() -> int:
@@ -374,6 +452,7 @@ def main() -> int:
     ap.add_argument("vasp_src", type=Path, help="Path to patched VASP 6.6.1 src/ directory")
     ap.add_argument("--run-cpp", action="store_true", help="Run gcc -E C-preprocessor verification")
     ap.add_argument("--wsl-cpp", action="store_true", help="Invoke gcc inside WSL")
+    ap.add_argument("--vaspsolpp-only", action="store_true", help="Verify standalone VASPsol++ without CP-VASP")
     args = ap.parse_args()
 
     src_dir = args.vasp_src
@@ -381,42 +460,41 @@ def main() -> int:
         src_dir = src_dir / "src"
 
     verify_objects(src_dir)
-    verify_raw_sources(src_dir)
+    verify_raw_sources(src_dir, vaspsolpp_only=args.vaspsolpp_only)
 
     if args.run_cpp or args.wsl_cpp:
         use_wsl = args.wsl_cpp or (os.name == "nt" and shutil.which("gcc") is None)
         configs = {
-            "std": ["-DMPI", "-Dvasp6", "-Dtbdyn", "-Dfock_dblbuf"],
-            "gam": ["-DMPI", "-Dvasp6", "-Dtbdyn", "-Dfock_dblbuf", "-DwNGZhalf"],
+            "std": ["-DMPI", "-Dvasp6", "-Dtbdyn", "-Dfock_dblbuf", "-DNGZhalf"],
+            "gam": ["-DMPI", "-Dvasp6", "-Dtbdyn", "-Dfock_dblbuf", "-DNGZhalf", "-DwNGZhalf"],
             "ncl_full": [
                 "-DMPI",
                 "-Dvasp6",
                 "-Dtbdyn",
                 "-Dfock_dblbuf",
-                "-Dsol_compat",
                 "-DVASP_HDF5",
                 "-Dlibbeef",
                 "-DPLUGINS",
                 "-DVASP_DEBUG",
             ],
-            "acc_offload": ["-DMPI", "-Dvasp6", "-Dtbdyn", "-DACC_OFFLOAD", "-DOFFLOADING"],
-            "omp_offload": ["-DMPI", "-Dvasp6", "-Dtbdyn", "-DOMP_OFFLOAD", "-DOFFLOADING"],
-            "serial": ["-Dvasp6", "-Dtbdyn"],
+            "acc_offload": ["-DMPI", "-Dvasp6", "-Dtbdyn", "-DNGZhalf", "-DACC_OFFLOAD", "-DOFFLOADING"],
+            "omp_offload": ["-DMPI", "-Dvasp6", "-Dtbdyn", "-DNGZhalf", "-DOMP_OFFLOAD", "-DOFFLOADING"],
+            "serial": ["-Dvasp6", "-Dtbdyn", "-DNGXhalf"],
         }
-        target_files = ["solvation.F", "mpi.F", "pot.F", "reader.F", "main.F"]
+        target_files = ["solvation.F", "pot.F", "electron.F", "force.F", "reader.F", "main.F"]
         for cfg_name, flags in configs.items():
             f90_map: dict[str, str] = {}
             for fn in target_files:
                 f90 = run_cpp_file(src_dir, fn, flags, use_wsl=use_wsl)
-                check_block_balance_and_macros(fn, f90, cfg_name)
+                check_block_balance_and_macros(fn, f90, cfg_name, vaspsolpp_only=args.vaspsolpp_only)
                 f90_map[fn] = f90
-            check_cross_file_interfaces(f90_map, cfg_name)
+            check_cross_file_interfaces(f90_map, cfg_name, vaspsolpp_only=args.vaspsolpp_only)
             print(
                 f"[OK] CPP + AST/interface verification passed for '{cfg_name}' "
                 f"({' '.join(flags)}) across {', '.join(target_files)}."
             )
 
-    print("\nALL VASP 6.6.1 + VASPsol + CP-VASP VERIFICATION CHECKS PASSED.")
+    print("\nALL VERSION 4 (VASP 6.6.1 + VASPsol++ + CP-VASP) VERIFICATION CHECKS PASSED.")
     return 0
 
 

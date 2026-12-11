@@ -19,19 +19,18 @@ EDIFF  = 1E-6
 # MD Parameters
 MDALGO = 2
 SMASS  = 0
-TEBEG  = 300
-TEEND  = 300
+TEBEG  = 300 ; TEEND = 300
 
-# VASPsol Implicit Electrolyte Model (used via Flash Solvation to reference potential)
+# VASPsol Implicit Electrolyte Model (1 M aqueous solution, Debye length ~3.0 A)
 LSOL       = .TRUE.
 EB_K       = 78.4
 LAMBDA_D_K = 3.0
 TAU        = 0.0
 
-# CP-VASP Parameters (Dynamic Velocity-Verlet potentiostat scheme, NESCHEME = 4)
-LCEP     = .TRUE.
-NESCHEME = 4
-NEADJUST = 1
-TARGETMU = -4.57
-Pn       = 0.0
-Mn       = 10.0
+# CP-VASP Parameters (Grand-Canonical AIMD with Nose-Hoover Chain potentiostat, NESCHEME = 5)
+LCEP       = .TRUE.
+NESCHEME   = 5
+NEADJUST   = 1
+TARGETMU   = -4.57
+T_eta      = 300
+eta_length = 1

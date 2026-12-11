@@ -11,64 +11,61 @@ CP-VASP has various algorithms to tune the electron number. Particularly, for MD
 
 ---
 
-# VASP 6.6.1 Support (Version 3 — VASPsol + CP-VASP)
+# Repository Versions Overview
 
-Full compatibility with **VASP 6.6.1** (working together with **VASPsol**) is provided in [`vasp.6.6.1/`](vasp.6.6.1/) (see [`vasp.6.6.1/VASP_6.6.1_ADAPTATION.md`](vasp.6.6.1/VASP_6.6.1_ADAPTATION.md) for complete technical details).
+| Folder | Target VASP | Implicit Electrolyte Model | Capabilities & Contents |
+| :--- | :--- | :--- | :--- |
+| **[`Version 1/`](Version%201/)** | VASP 6.1.x – 6.4.x | **VASPsol** (Linear PB) | Original CP-VASP v1 Manual, Examples, and [`Version 1/Patches/`](Version%201/Patches/) (`NESCHEME = 1..4`, `Pn`, `Mn`) |
+| **[`Version 2/`](Version%202/)** | VASP 6.3.2 / 6.4.2 | **VASPsol** & **VASPsol++** | CP-VASP v2 Manual, Examples, and Example Inputs (`NESCHEME = 1..5`, Nosé–Hoover Chain grand-canonical MD, Flash Solvation `LSOLOFF`) |
+| **[`Version 3/`](Version%203/)** | **VASP 6.6.1** | **VASPsol** (Linear PB, Apache-2.0) | Zero-fuzz VASP 6.6.1 + VASPsol + CP-VASP (full v2 + backward-compatible v1 engine), GPU offload & `#ifdef PLUGINS` safe, native `PROCESS_INCAR` / HDF5 support, installers, verifier, and Example Inputs |
+| **[`Version 4/`](Version%204/)** | **VASP 6.6.1** | **VASPsol++** (Nonlocal / Nonlinear / Steric PB, Apache-2.0) | Zero-fuzz VASP 6.6.1 + VASPsol++ + CP-VASP (full v2 + backward-compatible v1 engine), `vasp_std`/`vasp_gam`/`vasp_ncl` `RGRID` fixes, `-DVASP_HDF5` `.objects` ordering, OpenACC/OpenMP GPU offload support, installers, verifier, and Example Inputs |
 
-### Key VASP 6.6.1 Highlights
-- **Zero-fuzz (`--fuzz=0`) patching** across `main.F`, `mpi.F`, `pot.F`, `reader.F`, and `solvation.F` (no `.objects` edits required).
-- **VASP 6.6.1 `#ifdef PLUGINS` & GPU Offload safe**: Places `GET_FERMISHIFT` prior to `#ifdef PLUGINS` (which overwrites `CWORK` in VASP 6.6.1) and adds OpenACC (`GPACC`) / OpenMP Target (`GPOMP`) host-device synchronization around CPU solvation routines inside `POTLOK`.
-- **Native VASP 6.6.1 `reader_tags` (`INCAR_F`) integration**: All VASPsol and CP-VASP `INCAR` tags are parsed through `PROCESS_INCAR`, eliminating `UNUSED_INCAR_TAGS` warnings and supporting HDF5 (`vaspin.h5` / `vaspout.h5`) and `vasprun.xml`.
-- **Automatic `ERRFC` C-interface binding**: Recognizes VASP 6's standard `-Dvasp6` flag automatically (as well as `-Dsol_compat`).
+---
 
-### Installing on VASP 6.6.1
+# Quick Start for VASP 6.6.1
 
-**Option A — Automated script (Linux / WSL):**
+## Version 3 — VASP 6.6.1 + VASPsol + CP-VASP
+
+See [`Version 3/README.md`](Version%203/README.md) and [`Version 3/VASP_6.6.1_ADAPTATION.md`](Version%203/VASP_6.6.1_ADAPTATION.md) for full documentation.
+
 ```bash
-bash /path/to/CP-VASP-Version3/vasp.6.6.1/apply_vasp661_patch.sh /path/to/vasp.6.6.1
-```
+# Automated installation (supports --dry-run, --two-step, --vaspsol-only):
+bash "/path/to/CP-VASP/Version 3/apply_vasp661_patch.sh" /path/to/vasp.6.6.1
 
-**Option B — Manual one-step patch:**
-```bash
-cp /path/to/CP-VASP-Version3/vasp.6.6.1/solvation.F /path/to/vasp.6.6.1/src/solvation.F
+# Or manual one-step installation:
+cp "/path/to/CP-VASP/Version 3/solvation.F" /path/to/vasp.6.6.1/src/solvation.F
 cd /path/to/vasp.6.6.1/src
-patch --fuzz=0 -p0 < /path/to/CP-VASP-Version3/vasp.6.6.1/vasp6.6.1_vaspsol_cpm.patch
+patch --fuzz=0 -p0 < "/path/to/CP-VASP/Version 3/vasp6.6.1_vaspsol_cpm.patch"
 ```
 
-**Option C — Modular two-step patch (VASPsol 6.6.1 first, then CP-VASP 6.6.1):**
+## Version 4 — VASP 6.6.1 + VASPsol++ + CP-VASP
+
+See [`Version 4/README.md`](Version%204/README.md) and [`Version 4/VASP_6.6.1_VASPSOLPP_ADAPTATION.md`](Version%204/VASP_6.6.1_VASPSOLPP_ADAPTATION.md) for full documentation.
+
 ```bash
-cp /path/to/CP-VASP-Version3/vasp.6.6.1/vaspsol/solvation.F /path/to/vasp.6.6.1/src/solvation.F
+# Automated installation (supports --dry-run, --two-step, --vaspsolpp-only):
+bash "/path/to/CP-VASP/Version 4/apply_vasp661_vaspsolpp_patch.sh" /path/to/vasp.6.6.1
+
+# Or manual one-step installation:
+cp "/path/to/CP-VASP/Version 4/solvation.F" /path/to/vasp.6.6.1/src/solvation.F
 cd /path/to/vasp.6.6.1/src
-patch --fuzz=0 -p0 < /path/to/CP-VASP-Version3/vasp.6.6.1/VASPsol_VASP661.patch
-patch --fuzz=0 -p0 < /path/to/CP-VASP-Version3/vasp.6.6.1/vasp6.6.1_cpm.patch
+patch --fuzz=0 -p0 < "/path/to/CP-VASP/Version 4/vasp6.6.1_vaspsolpp_cpm.patch"
 ```
 
-Then configure `makefile.include` and compile VASP 6.6.1 as usual:
+Then configure `makefile.include` and compile VASP 6.6.1:
 ```bash
 cd /path/to/vasp.6.6.1
 make veryclean
 make DEPS=1 -j$(nproc) std gam ncl
 ```
 
-Ready-to-run VASP 6.6.1 + VASPsol + CP-VASP example inputs (`Fixed_Structure`, `Ionic_Relaxation`, `MD_Exact_Potential`, `MD_Dynamic_Potentiostat`) are provided in [`vasp.6.6.1/examples/`](vasp.6.6.1/examples/).
-
----
-
-# Legacy VASP Versions (VASP 6.1.x – 6.4.x)
-
-- **Legacy patches for VASP 6.1/6.2 and VASP 6.3/6.4**: Retained in [`legacy/`](legacy/) (`VASPsol_VASP630.patch`, `vasp6.4_6.3_cpm.patch`, `vasp6.2_6.1_cpm.patch`); see [`legacy/README.md`](legacy/README.md).
-- **Manuals & Documentation**:
-  - [`Version 1/`](Version%201/): CP-VASP v1 Manual and Examples (`NESCHEME = 1..4`, `Pn`, `Mn`, VASPsol).
-  - [`Version 2/`](Version%202/): CP-VASP v2 Manual, Examples, and Example Inputs (VASP 6.3.2 / 6.4.2, VASPsol & VASPsol++).
-  - [`vasp.6.6.1/`](vasp.6.6.1/): VASP 6.6.1 Adaptation Guide, patches, adapted Apache-2.0 `solvation.F`, installer/verifier scripts, and VASPsol+CP-VASP examples.
-
 ---
 
 # Key Features
 
-1. Flash solvation method to avoid flying water problem in MD
-2. Dynamic potentiostat and grand-canonical ensemble support for electron dynamics
-3. Full compatibility across VASP 6.1–6.4 (`legacy/`) and **VASP 6.6.1** (`vasp.6.6.1/`)
+1. **Flash Solvation (`LSOLOFF`)** to eliminate the "flying solvent" problem and accelerate constant-potential AIMD.
+2. **Grand-Canonical Electron Dynamics (`NESCHEME = 1..5`)**, including secant potential controllers (`1..3`), Velocity-Verlet dynamic potentiostat (`4`), and Nosé–Hoover Chain grand-canonical AIMD (`5`).
+3. **Full VASP 6.6.1 Support** for both **VASPsol** ([`Version 3/`](Version%203/)) and **VASPsol++** ([`Version 4/`](Version%204/)), alongside archived VASP 6.1–6.4 patches ([`Version 1/Patches/`](Version%201/Patches/)) and manuals ([`Version 1/`](Version%201/), [`Version 2/`](Version%202/)).
 
 # Troubleshooting & Discussion
 <p>If you encounter issues using CP-VASP or have questions/comments, please check the issues tab on the upstream GitHub repository. If you don't see your issue or question, please make a post and we will assist you.</p>
@@ -79,8 +76,12 @@ Ready-to-run VASP 6.6.1 + VASPsol + CP-VASP example inputs (`Fixed_Structure`, `
     <li>Zhao, X.; Liu, Y. Origin of Selective Production of Hydrogen Peroxide by Electrochemical Oxygen Reduction. <em>Journal of the American Chemical Society</em> <strong>2021</strong>, <em>143</em> (25), 9423-9428.</li>
     <li>Yu, S.; Levell, Z.; Jiang, Z.; Zhao, X.; Liu, Y. What Is the Rate-Limiting Step of Oxygen Reduction Reaction on Fe–N–C Catalysts? <em>Journal of the American Chemical Society</em> <strong>2023</strong>, <em>145</em> (46), 25352-25356.</li>
 </ul>
-When using VASPsol, please also cite:<br>
+When using VASPsol (Version 1–3), please also cite:<br>
 <ul>
     <li>Mathew, K.; Sundararaman, R.; Letchworth-Weaver, K.; Arias, T. A.; Hennig, R. G. Implicit solvation model for density-functional study of nanocrystal surfaces and reaction pathways. <em>J. Chem. Phys.</em> <strong>2014</strong>, <em>140</em>, 084106.</li>
     <li>Mathew, K.; Kolluru, V. S. C.; Mula, S.; Steinmann, S. N.; Hennig, R. G. Implicit self-consistent electrolyte model in plane-wave density-functional theory. <em>J. Chem. Phys.</em> <strong>2019</strong>, <em>151</em>, 234101.</li>
+</ul>
+When using VASPsol++ (Version 2 / Version 4), please also cite:<br>
+<ul>
+    <li>Islam, S. M.; Khezeli, F.; Ringe, S.; Plaisance, C. An implicit electrolyte model for plane wave density functional theory exhibiting nonlinear response and a nonlocal cavity definition. <em>J. Chem. Phys.</em> <strong>2023</strong>, <em>159</em>, 234117.</li>
 </ul></p>

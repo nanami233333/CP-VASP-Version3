@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Applies VASPsol + CP-VASP patches to a VASP 6.6.1 source tree with strict --fuzz=0 verification.
+    Applies Version 3 (VASPsol + CP-VASP) patches to a VASP 6.6.1 source tree with strict --fuzz=0 verification.
 .EXAMPLE
-    .\apply_vasp661_patch.ps1 -VaspRoot "D:\path\to\vasp.6.6.1" -DryRun
-    .\apply_vasp661_patch.ps1 -VaspRoot "D:\path\to\vasp.6.6.1"
-    .\apply_vasp661_patch.ps1 -VaspRoot "D:\path\to\vasp.6.6.1" -TwoStep
+    .\apply_vasp661_patch.ps1 -VaspRoot "C:\path\to\vasp.6.6.1" -DryRun
+    .\apply_vasp661_patch.ps1 -VaspRoot "C:\path\to\vasp.6.6.1"
+    .\apply_vasp661_patch.ps1 -VaspRoot "C:\path\to\vasp.6.6.1" -TwoStep
 #>
 [CmdletBinding()]
 param(
@@ -34,7 +34,6 @@ foreach ($req in @("main.F", "mpi.F", "pot.F", "reader.F", "solvation.F", ".obje
     }
 }
 
-# Locate patch.exe (Git for Windows or PATH)
 $PatchExe = $null
 $gitPatch = "C:\Program Files\Git\usr\bin\patch.exe"
 if (Test-Path $gitPatch) {
@@ -87,7 +86,7 @@ if ($DryRun) {
     return
 }
 
-$BackupDir = Join-Path $VaspSrc ".backup_pre_cpvasp661"
+$BackupDir = Join-Path $VaspSrc ".backup_pre_cpvasp661_v3"
 if (-not (Test-Path $BackupDir)) {
     New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
     foreach ($f in @("main.F", "mpi.F", "pot.F", "reader.F", "solvation.F")) {
@@ -106,7 +105,7 @@ if ($VaspSolOnly) {
     Invoke-StrictPatch -WorkDir $VaspSrc -PatchFile (Join-Path $ScriptDir "VASPsol_VASP661.patch") -IsDryRun $false
     Invoke-StrictPatch -WorkDir $VaspSrc -PatchFile (Join-Path $ScriptDir "vasp6.6.1_cpm.patch") -IsDryRun $false
 } else {
-    Write-Host "[2/3] Applying combined VASPsol + CP-VASP 6.6.1..."
+    Write-Host "[2/3] Applying combined Version 3 (VASPsol + CP-VASP) 6.6.1..."
     Copy-Item -Force -Path (Join-Path $ScriptDir "solvation.F") -Destination (Join-Path $VaspSrc "solvation.F")
     Invoke-StrictPatch -WorkDir $VaspSrc -PatchFile (Join-Path $ScriptDir "vasp6.6.1_vaspsol_cpm.patch") -IsDryRun $false
 }
@@ -116,4 +115,4 @@ if ($null -ne $rejs -and $rejs.Count -gt 0) {
     throw "Reject files detected in ${VaspSrc}: $($rejs.Name -join ', ')"
 }
 
-Write-Host "[3/3] Patch applied cleanly (0 rejects, 0 fuzz)."
+Write-Host "[3/3] Version 3 patch applied cleanly (0 rejects, 0 fuzz)."
