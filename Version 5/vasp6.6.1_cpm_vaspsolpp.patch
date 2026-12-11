@@ -1,0 +1,847 @@
+--- main.F
++++ main.F
+@@ -495,6 +495,32 @@
+       INTEGER :: IH5ERR
+       CHARACTER(4) :: POTENTIALTYP
+ #endif
++!cpm
++      REAL(q) TARGETMU  ! Target electrolyte-referenced Fermi level (-e * U_target)
++      REAL(q) echange   ! Electron number increment in a step
++      REAL(q) INIT_ECHANGE
++      REAL(q) CNNE
++      REAL(q) GCE
++      REAL(q) CAPACITANCE
++      REAL(q) ECHANGE_MAX
++      REAL(q) CAP_MAX
++      REAL(q) capmin
++      REAL(q) FERMICONVERGE
++      REAL(q) old_nele
++      REAL(q) old_phi
++      REAL(q) old_cap
++      REAL(q) mu_cpm, mu_cpm_cur
++      REAL(q) TOTEN_CPM_SOLV, TOTEN_CPM_VAC, F_CPM_SOLV
++      REAL(q) Vne, Vne_print, Mne, F_ne, dt_cpm, dt_next
++      REAL(q) T_eta, M_eta, kT_eta, G_eta, w_sy, delta_nhc, aa_nhc
++      REAL(q), ALLOCATABLE :: eta_pos(:), v_eta(:)
++      INTEGER NEADJUST
++      INTEGER NESCHEME
++      INTEGER MAX_CPM_SCF
++      INTEGER eta_length
++      INTEGER SCF_COUNTER, LAST_CPM_STEP, I_SY, I_RESPA, J_NHC
++      LOGICAL LCEP, LSOLOFF, LSOL_CPM_ORIG, LDO_CPM_STEP, LDO_CPM_VAC_SCF
++      LOGICAL LCPM_STOP, LCPM_EDIFFG_MET
+ #ifdef PROFILING
+ !=======================================================================
+ !  initialise profiling
+@@ -761,6 +787,9 @@
+ #ifdef libbeef
+          ,LBEEFENS,LBEEFBAS &
+ #endif
++!cpm
++         ,TARGETMU,INIT_ECHANGE,ECHANGE_MAX,CAP_MAX,NEADJUST,NESCHEME,FERMICONVERGE, &
++          LCEP,LSOLOFF,Vne,Mne,T_eta,M_eta,eta_length,MAX_CPM_SCF &
+          )
+ 
+ #ifdef VASP_DEBUG
+@@ -3159,6 +3188,8 @@
+             IF(IO%IU6>=0)  WRITE(TIU6,200) RHOTOT(1:WDES%NCDIJ)
+  200        FORMAT(' number of electron ',F15.7,' magnetization ',3F15.7)
+          ENDIF
++!cpm
++         CNNE = SUM(T_INFO%NITYP(1:T_INFO%NTYP)*P(1:T_INFO%NTYP)%ZVALF*T_INFO%VCA(1:T_INFO%NTYP))
+ 
+       ! set the partial core density
+          DENCOR=0
+@@ -3577,6 +3608,24 @@
+ ! solvation__
+       CALL SOL_INIT(GRIDC, LATT_CUR, T_INFO, P, IO, INFO)
+ ! solvation__
++!cpm
++      LSOL_CPM_ORIG = SOL_IS_ENABLED()
++      old_phi = TARGETMU + 100.0_q * FERMICONVERGE + 1.0_q
++      mu_cpm_cur = old_phi
++      TOTEN_CPM_SOLV = 0.0_q
++      TOTEN_CPM_VAC = 0.0_q
++      F_CPM_SOLV = 0.0_q
++      Vne_print = Vne
++      IF (LCEP) THEN
++         CALL SOL_DISABLE_CONST_POT(IO%IU0, IO%IU6)
++         IF (.NOT. LSOL_CPM_ORIG) THEN
++            IF (IO%IU0>=0) WRITE(TIU0,*) &
++              'WARNING (CP-VASP): LCEP=.TRUE. requires LSOL=.TRUE. to reference the Fermi level.'
++         ELSE IF (.NOT. SOL_HAS_IONS()) THEN
++            IF (IO%IU0>=0) WRITE(TIU0,*) &
++              'WARNING (CP-VASP): Enable ionic screening (C_MOLAR>0 or LAMBDA_D_K>0) so bulk potential = 0 V.'
++         ENDIF
++      ENDIF
+ 
+ !!      PROFILING_START('ion_loop_main')
+ !=======================================================================
+@@ -3744,7 +3793,469 @@
+ 
+       CALL XML_TAG("calculation")
+ 
+-      CALL ELECTRONIC_OPTIMIZATION
++!================================ cpm modification ==================================!
++      IF (LCEP .AND. (DYN%IBRION==-1 .OR. DYN%IBRION==0 .OR. &
++     &    DYN%IBRION==1 .OR. DYN%IBRION==2 .OR. DYN%IBRION==3)) THEN
++        capmin = 0.0_q
++        IF (NSTEP == 1) THEN
++          old_cap = 0.1_q
++          CAPACITANCE = 0.5_q
++          LAST_CPM_STEP = 1
++          IF (NESCHEME == 5) THEN
++            IF (ALLOCATED(eta_pos)) DEALLOCATE(eta_pos)
++            IF (ALLOCATED(v_eta)) DEALLOCATE(v_eta)
++            ALLOCATE(eta_pos(eta_length), v_eta(eta_length))
++            eta_pos = 0.0_q
++            v_eta = 0.0_q
++          ENDIF
++        ENDIF
++
++        LDO_CPM_STEP = (NSTEP == 1 .OR. MOD(NSTEP, NEADJUST) == 0)
++
++        IF (LDO_CPM_STEP) THEN
++          IF (LSOL_CPM_ORIG) THEN
++            CALL SOL_SET_ACTIVE(.TRUE.)
++          ENDIF
++
++          IF (NESCHEME == 1) THEN
++            IF (NSTEP == 1) THEN
++              SCF_COUNTER = 1
++              DO
++                IF (SCF_COUNTER > 1) THEN
++                  INFO%NELECT = INFO%NELECT + echange
++                  IF (ABS(INFO%NELECT - echange) > 1.0E-12_q) THEN
++                    DO I=1,GRIDC%MPLWV
++                      DO J=1,WDES%NCDIJ
++                        CHTOT(I,J) = CHTOT(I,J) * (INFO%NELECT) / (INFO%NELECT - echange)
++                      END DO
++                    END DO
++                  ENDIF
++                  INFO%LPOTOK = .FALSE.
++                  MIX%LRESET = .TRUE.
++                END IF
++                CALL ELECTRONIC_OPTIMIZATION
++                IF (INFO%NELMDL < 0) INFO%NELMDL = 0
++                mu_cpm = EFERMI
++                mu_cpm_cur = mu_cpm
++
++                IF (SCF_COUNTER == 1) THEN
++                  echange = SIGN(INIT_ECHANGE, (TARGETMU - mu_cpm))
++                  CAPACITANCE = 0.5_q
++                ELSE
++                  IF (ABS(mu_cpm - old_phi) > 1.0E-12_q) THEN
++                    CAPACITANCE = (INFO%NELECT - old_nele) / (mu_cpm - old_phi)
++                  ELSE
++                    CAPACITANCE = old_cap
++                  ENDIF
++                  IF (CAPACITANCE < capmin) CAPACITANCE = old_cap
++                  IF (CAPACITANCE > CAP_MAX) CAPACITANCE = CAP_MAX
++                  echange = (TARGETMU - mu_cpm) * CAPACITANCE
++                ENDIF
++                IF (ABS(echange) > ECHANGE_MAX .AND. ECHANGE_MAX > 0.0_q) THEN
++                  echange = SIGN(ECHANGE_MAX, echange)
++                ENDIF
++
++                old_nele = INFO%NELECT
++                old_phi = mu_cpm
++                old_cap = CAPACITANCE
++                IF (ABS(TARGETMU - old_phi) < FERMICONVERGE) THEN
++                  EXIT
++                ELSE
++                  io_begin
++                  IF (IO%IU0>=0) WRITE(TIU0, 2981) NSTEP, SCF_COUNTER, INFO%NELECT, &
++                 &                                 old_phi, TARGETMU, CAPACITANCE
++                  IF (IO%LOPEN) WRITE(17, 2981) NSTEP, SCF_COUNTER, INFO%NELECT, &
++                 &                              old_phi, TARGETMU, CAPACITANCE
++                  io_end
++                  LCPM_STOP = INFO%LHARD .OR. INFO%LSOFT .OR. INFO%LSOFT_TRIGGER
++#ifndef noSTOPCAR
++#ifndef F90_T3D
++                  IF (.NOT. LCPM_STOP) THEN
++                    LTMP = .FALSE.
++                    CALL RDATAB(IO%LOPEN,'STOPCAR',99,'LSTOP','=','#',';','L', &
++                                IDUM,RDUM,CDUM,LTMP,CHARAC,NCOUNT,1,IERR)
++                    IF (.NOT. LTMP) THEN
++                      CALL RDATAB(IO%LOPEN,'STOPCAR',99,'LABORT','=','#',';','L', &
++                                  IDUM,RDUM,CDUM,LTMP,CHARAC,NCOUNT,1,IERR)
++                    ENDIF
++                    ITMP = 0
++                    IF (LTMP) ITMP = 1
++                    CALLMPI ( M_sum_i(COMM_WORLD, ITMP, 1))
++                    IF (ITMP > 0) THEN
++                      CALL TRIGGER_SOFT_STOP(INFO%LSOFT_TRIGGER, .TRUE.)
++                      LCPM_STOP = .TRUE.
++                    ENDIF
++                  ENDIF
++#endif
++#endif
++                  IF (LCPM_STOP) THEN
++                    io_begin
++                    IF (IO%IU0>=0) WRITE(TIU0, 2984) NSTEP, SCF_COUNTER, INFO%NELECT, old_phi, TARGETMU
++                    IF (IO%IU6>=0) WRITE(TIU6, 2984) NSTEP, SCF_COUNTER, INFO%NELECT, old_phi, TARGETMU
++                    io_end
++                    EXIT
++                  ENDIF
++                  IF (SCF_COUNTER >= MAX_CPM_SCF) THEN
++                    io_begin
++                    IF (IO%IU0>=0) WRITE(TIU0, 2982) NSTEP, MAX_CPM_SCF, old_phi, TARGETMU, &
++                   &                                 ABS(TARGETMU - old_phi), FERMICONVERGE
++                    IF (IO%IU6>=0) WRITE(TIU6, 2982) NSTEP, MAX_CPM_SCF, old_phi, TARGETMU, &
++                   &                                 ABS(TARGETMU - old_phi), FERMICONVERGE
++                    io_end
++                    EXIT
++                  ENDIF
++                  SCF_COUNTER = SCF_COUNTER + 1
++                END IF
++              ENDDO
++            ELSE
++              INFO%NELECT = INFO%NELECT + echange
++              IF (ABS(INFO%NELECT - echange) > 1.0E-12_q) THEN
++                DO I=1,GRIDC%MPLWV
++                  DO J=1,WDES%NCDIJ
++                    CHTOT(I,J) = CHTOT(I,J) * (INFO%NELECT) / (INFO%NELECT - echange)
++                  END DO
++                END DO
++              ENDIF
++              INFO%LPOTOK = .FALSE.
++              MIX%LRESET = .TRUE.
++              CALL ELECTRONIC_OPTIMIZATION
++              IF (INFO%NELMDL < 0) INFO%NELMDL = 0
++              mu_cpm = EFERMI
++              mu_cpm_cur = mu_cpm
++              IF (ABS(mu_cpm - old_phi) > 1.0E-12_q) THEN
++                CAPACITANCE = (INFO%NELECT - old_nele) / (mu_cpm - old_phi)
++              ELSE
++                CAPACITANCE = old_cap
++              ENDIF
++              IF (CAPACITANCE < capmin) CAPACITANCE = old_cap
++              IF (CAPACITANCE > CAP_MAX) CAPACITANCE = CAP_MAX
++              echange = (TARGETMU - mu_cpm) * CAPACITANCE
++              IF (ABS(echange) > ECHANGE_MAX .AND. ECHANGE_MAX > 0.0_q) THEN
++                echange = SIGN(ECHANGE_MAX, echange)
++              ENDIF
++              old_nele = INFO%NELECT
++              old_phi = mu_cpm
++              old_cap = CAPACITANCE
++            ENDIF
++
++          ELSE IF (NESCHEME == 2) THEN
++            IF (NSTEP == 1) THEN
++              CALL ELECTRONIC_OPTIMIZATION
++              IF (INFO%NELMDL < 0) INFO%NELMDL = 0
++              mu_cpm = EFERMI
++              mu_cpm_cur = mu_cpm
++              echange = SIGN(INIT_ECHANGE, (TARGETMU - mu_cpm))
++              CAPACITANCE = 0.5_q
++            ELSE
++              INFO%NELECT = INFO%NELECT + echange
++              IF (ABS(INFO%NELECT - echange) > 1.0E-12_q) THEN
++                DO I=1,GRIDC%MPLWV
++                  DO J=1,WDES%NCDIJ
++                    CHTOT(I,J) = CHTOT(I,J) * (INFO%NELECT) / (INFO%NELECT - echange)
++                  END DO
++                END DO
++              ENDIF
++              INFO%LPOTOK = .FALSE.
++              MIX%LRESET = .TRUE.
++              CALL ELECTRONIC_OPTIMIZATION
++              IF (INFO%NELMDL < 0) INFO%NELMDL = 0
++              mu_cpm = EFERMI
++              mu_cpm_cur = mu_cpm
++              IF (ABS(mu_cpm - old_phi) > 1.0E-12_q) THEN
++                CAPACITANCE = (INFO%NELECT - old_nele) / (mu_cpm - old_phi)
++              ELSE
++                CAPACITANCE = old_cap
++              ENDIF
++              IF (CAPACITANCE < capmin) CAPACITANCE = old_cap
++              IF (CAPACITANCE > CAP_MAX) CAPACITANCE = CAP_MAX
++              echange = (TARGETMU - mu_cpm) * CAPACITANCE
++            ENDIF
++            IF (ABS(echange) > ECHANGE_MAX .AND. ECHANGE_MAX > 0.0_q) THEN
++              echange = SIGN(ECHANGE_MAX, echange)
++            ENDIF
++            old_nele = INFO%NELECT
++            old_phi = mu_cpm
++            old_cap = CAPACITANCE
++
++          ELSE IF (NESCHEME == 3) THEN
++            SCF_COUNTER = 1
++            DO
++              IF (NSTEP > 1 .OR. SCF_COUNTER > 1) THEN
++                INFO%NELECT = INFO%NELECT + echange
++                IF (ABS(INFO%NELECT - echange) > 1.0E-12_q) THEN
++                  DO I=1,GRIDC%MPLWV
++                    DO J=1,WDES%NCDIJ
++                      CHTOT(I,J) = CHTOT(I,J) * (INFO%NELECT) / (INFO%NELECT - echange)
++                    END DO
++                  END DO
++                ENDIF
++                INFO%LPOTOK = .FALSE.
++                MIX%LRESET = .TRUE.
++              END IF
++              CALL ELECTRONIC_OPTIMIZATION
++              IF (INFO%NELMDL < 0) INFO%NELMDL = 0
++              mu_cpm = EFERMI
++              mu_cpm_cur = mu_cpm
++
++              IF (NSTEP == 1 .AND. SCF_COUNTER == 1) THEN
++                echange = SIGN(INIT_ECHANGE, (TARGETMU - mu_cpm))
++                CAPACITANCE = 0.5_q
++              ELSE
++                IF (ABS(mu_cpm - old_phi) > 1.0E-12_q) THEN
++                  CAPACITANCE = (INFO%NELECT - old_nele) / (mu_cpm - old_phi)
++                ELSE
++                  CAPACITANCE = old_cap
++                ENDIF
++                IF (CAPACITANCE < capmin) CAPACITANCE = old_cap
++                IF (CAPACITANCE > CAP_MAX) CAPACITANCE = CAP_MAX
++                echange = (TARGETMU - mu_cpm) * CAPACITANCE
++              ENDIF
++              IF (ABS(echange) > ECHANGE_MAX .AND. ECHANGE_MAX > 0.0_q) THEN
++                echange = SIGN(ECHANGE_MAX, echange)
++              ENDIF
++
++              old_nele = INFO%NELECT
++              old_phi = mu_cpm
++              old_cap = CAPACITANCE
++              IF (ABS(TARGETMU - old_phi) < FERMICONVERGE) THEN
++                EXIT
++              ELSE
++                io_begin
++                IF (IO%IU0>=0) WRITE(TIU0, 2981) NSTEP, SCF_COUNTER, INFO%NELECT, &
++               &                                 old_phi, TARGETMU, CAPACITANCE
++                IF (IO%LOPEN) WRITE(17, 2981) NSTEP, SCF_COUNTER, INFO%NELECT, &
++               &                              old_phi, TARGETMU, CAPACITANCE
++                io_end
++                LCPM_STOP = INFO%LHARD .OR. INFO%LSOFT .OR. INFO%LSOFT_TRIGGER
++#ifndef noSTOPCAR
++#ifndef F90_T3D
++                IF (.NOT. LCPM_STOP) THEN
++                  LTMP = .FALSE.
++                  CALL RDATAB(IO%LOPEN,'STOPCAR',99,'LSTOP','=','#',';','L', &
++                              IDUM,RDUM,CDUM,LTMP,CHARAC,NCOUNT,1,IERR)
++                  IF (.NOT. LTMP) THEN
++                    CALL RDATAB(IO%LOPEN,'STOPCAR',99,'LABORT','=','#',';','L', &
++                                IDUM,RDUM,CDUM,LTMP,CHARAC,NCOUNT,1,IERR)
++                  ENDIF
++                  ITMP = 0
++                  IF (LTMP) ITMP = 1
++                  CALLMPI ( M_sum_i(COMM_WORLD, ITMP, 1))
++                  IF (ITMP > 0) THEN
++                    CALL TRIGGER_SOFT_STOP(INFO%LSOFT_TRIGGER, .TRUE.)
++                    LCPM_STOP = .TRUE.
++                  ENDIF
++                ENDIF
++#endif
++#endif
++                IF (LCPM_STOP) THEN
++                  io_begin
++                  IF (IO%IU0>=0) WRITE(TIU0, 2984) NSTEP, SCF_COUNTER, INFO%NELECT, old_phi, TARGETMU
++                  IF (IO%IU6>=0) WRITE(TIU6, 2984) NSTEP, SCF_COUNTER, INFO%NELECT, old_phi, TARGETMU
++                  io_end
++                  EXIT
++                ENDIF
++                IF (SCF_COUNTER >= MAX_CPM_SCF) THEN
++                  io_begin
++                  IF (IO%IU0>=0) WRITE(TIU0, 2982) NSTEP, MAX_CPM_SCF, old_phi, TARGETMU, &
++                 &                                 ABS(TARGETMU - old_phi), FERMICONVERGE
++                  IF (IO%IU6>=0) WRITE(TIU6, 2982) NSTEP, MAX_CPM_SCF, old_phi, TARGETMU, &
++                 &                                 ABS(TARGETMU - old_phi), FERMICONVERGE
++                  io_end
++                  EXIT
++                ENDIF
++                SCF_COUNTER = SCF_COUNTER + 1
++              END IF
++            ENDDO
++
++          ELSE IF ((NESCHEME == 4 .OR. NESCHEME == 5) .AND. DYN%IBRION == 0) THEN
++            IF (NSTEP > 1) THEN
++              dt_cpm = DYN%POTIM * REAL(NSTEP - LAST_CPM_STEP, q)
++              INFO%NELECT = INFO%NELECT + echange
++              IF (ABS(INFO%NELECT - echange) > 1.0E-12_q) THEN
++                DO I=1,GRIDC%MPLWV
++                  DO J=1,WDES%NCDIJ
++                    CHTOT(I,J) = CHTOT(I,J) * (INFO%NELECT) / (INFO%NELECT - echange)
++                  END DO
++                END DO
++              ENDIF
++              INFO%LPOTOK = .FALSE.
++              MIX%LRESET = .TRUE.
++            ELSE
++              dt_cpm = DYN%POTIM * REAL(NEADJUST, q)
++            ENDIF
++
++            CALL ELECTRONIC_OPTIMIZATION
++            IF (INFO%NELMDL < 0) INFO%NELMDL = 0
++            mu_cpm = EFERMI
++            mu_cpm_cur = mu_cpm
++            F_ne = TARGETMU - mu_cpm
++
++            IF (NSTEP > 1) THEN
++              ! Complete second half-step of Velocity-Verlet + MTTK NHC to obtain Vne(t)
++              Vne = Vne + 0.5_q * dt_cpm * (F_ne / Mne)
++              IF (NESCHEME == 5 .AND. M_eta > 0.0_q) THEN
++                kT_eta = BOLKEV * T_eta
++                DO I_SY = 1, 3
++                  IF (I_SY == 2) THEN
++                    w_sy = 1.0_q - 2.0_q / (2.0_q - 2.0_q**(1.0_q/3.0_q))
++                  ELSE
++                    w_sy = 1.0_q / (2.0_q - 2.0_q**(1.0_q/3.0_q))
++                  ENDIF
++                  DO I_RESPA = 1, 4
++                    delta_nhc = w_sy * (0.5_q * dt_cpm) / 4.0_q
++                    IF (eta_length == 1) THEN
++                      G_eta = (Mne * Vne * Vne - kT_eta) / M_eta
++                    ELSE
++                      G_eta = (M_eta * v_eta(eta_length-1)**2 - kT_eta) / M_eta
++                    ENDIF
++                    v_eta(eta_length) = v_eta(eta_length) + 0.5_q * delta_nhc * G_eta
++                    DO J_NHC = eta_length - 1, 1, -1
++                      aa_nhc = EXP(-0.25_q * delta_nhc * v_eta(J_NHC+1))
++                      IF (J_NHC == 1) THEN
++                        G_eta = (Mne * Vne * Vne - kT_eta) / M_eta
++                      ELSE
++                        G_eta = (M_eta * v_eta(J_NHC-1)**2 - kT_eta) / M_eta
++                      ENDIF
++                      v_eta(J_NHC) = (v_eta(J_NHC) * aa_nhc + 0.5_q * delta_nhc * G_eta) * aa_nhc
++                    ENDDO
++                    Vne = Vne * EXP(-delta_nhc * v_eta(1))
++                    DO J_NHC = 1, eta_length
++                      eta_pos(J_NHC) = eta_pos(J_NHC) + delta_nhc * v_eta(J_NHC)
++                    ENDDO
++                    DO J_NHC = 1, eta_length - 1
++                      aa_nhc = EXP(-0.25_q * delta_nhc * v_eta(J_NHC+1))
++                      IF (J_NHC == 1) THEN
++                        G_eta = (Mne * Vne * Vne - kT_eta) / M_eta
++                      ELSE
++                        G_eta = (M_eta * v_eta(J_NHC-1)**2 - kT_eta) / M_eta
++                      ENDIF
++                      v_eta(J_NHC) = (v_eta(J_NHC) * aa_nhc + 0.5_q * delta_nhc * G_eta) * aa_nhc
++                    ENDDO
++                    IF (eta_length == 1) THEN
++                      G_eta = (Mne * Vne * Vne - kT_eta) / M_eta
++                    ELSE
++                      G_eta = (M_eta * v_eta(eta_length-1)**2 - kT_eta) / M_eta
++                    ENDIF
++                    v_eta(eta_length) = v_eta(eta_length) + 0.5_q * delta_nhc * G_eta
++                  ENDDO
++                ENDDO
++              ENDIF
++              dt_next = dt_cpm
++            ELSE
++              dt_next = DYN%POTIM * REAL(MAX(1, MERGE(1, NEADJUST - 1, NEADJUST == 1)), q)
++            ENDIF
++
++            Vne_print = Vne
++
++            ! Execute first half-step of Velocity-Verlet + MTTK NHC toward next adjusted step
++            IF (NESCHEME == 5 .AND. M_eta > 0.0_q) THEN
++              kT_eta = BOLKEV * T_eta
++              DO I_SY = 1, 3
++                IF (I_SY == 2) THEN
++                  w_sy = 1.0_q - 2.0_q / (2.0_q - 2.0_q**(1.0_q/3.0_q))
++                ELSE
++                  w_sy = 1.0_q / (2.0_q - 2.0_q**(1.0_q/3.0_q))
++                ENDIF
++                DO I_RESPA = 1, 4
++                  delta_nhc = w_sy * (0.5_q * dt_next) / 4.0_q
++                  IF (eta_length == 1) THEN
++                    G_eta = (Mne * Vne * Vne - kT_eta) / M_eta
++                  ELSE
++                    G_eta = (M_eta * v_eta(eta_length-1)**2 - kT_eta) / M_eta
++                  ENDIF
++                  v_eta(eta_length) = v_eta(eta_length) + 0.5_q * delta_nhc * G_eta
++                  DO J_NHC = eta_length - 1, 1, -1
++                    aa_nhc = EXP(-0.25_q * delta_nhc * v_eta(J_NHC+1))
++                    IF (J_NHC == 1) THEN
++                      G_eta = (Mne * Vne * Vne - kT_eta) / M_eta
++                    ELSE
++                      G_eta = (M_eta * v_eta(J_NHC-1)**2 - kT_eta) / M_eta
++                    ENDIF
++                    v_eta(J_NHC) = (v_eta(J_NHC) * aa_nhc + 0.5_q * delta_nhc * G_eta) * aa_nhc
++                  ENDDO
++                  Vne = Vne * EXP(-delta_nhc * v_eta(1))
++                  DO J_NHC = 1, eta_length
++                    eta_pos(J_NHC) = eta_pos(J_NHC) + delta_nhc * v_eta(J_NHC)
++                  ENDDO
++                  DO J_NHC = 1, eta_length - 1
++                    aa_nhc = EXP(-0.25_q * delta_nhc * v_eta(J_NHC+1))
++                    IF (J_NHC == 1) THEN
++                      G_eta = (Mne * Vne * Vne - kT_eta) / M_eta
++                    ELSE
++                      G_eta = (M_eta * v_eta(J_NHC-1)**2 - kT_eta) / M_eta
++                    ENDIF
++                    v_eta(J_NHC) = (v_eta(J_NHC) * aa_nhc + 0.5_q * delta_nhc * G_eta) * aa_nhc
++                  ENDDO
++                  IF (eta_length == 1) THEN
++                    G_eta = (Mne * Vne * Vne - kT_eta) / M_eta
++                  ELSE
++                    G_eta = (M_eta * v_eta(eta_length-1)**2 - kT_eta) / M_eta
++                  ENDIF
++                  v_eta(eta_length) = v_eta(eta_length) + 0.5_q * delta_nhc * G_eta
++                ENDDO
++              ENDDO
++            ENDIF
++            Vne = Vne + 0.5_q * dt_next * (F_ne / Mne)
++            echange = Vne * dt_next
++            IF (ABS(echange) > ECHANGE_MAX .AND. ECHANGE_MAX > 0.0_q) THEN
++              echange = SIGN(ECHANGE_MAX, echange)
++            ENDIF
++            old_nele = INFO%NELECT
++            old_phi = mu_cpm
++
++          ELSE
++            IF (IO%IU0>=0) WRITE(TIU0, *) &
++              "WARNING! An improper NESCHEME is chosen. Constant potential is ignored."
++            CALL ELECTRONIC_OPTIMIZATION
++            IF (INFO%NELMDL < 0) INFO%NELMDL = 0
++            old_phi = EFERMI
++            mu_cpm_cur = EFERMI
++          ENDIF
++
++2981      FORMAT('CPM-scf: NSTEP= ',I4, ' SCF= ',I4, ' N_ele= ', f12.6, &
++         &       ' mu_e= ', f10.6,' TARGET= ',f10.6, ' cap= ', f10.6)
++2982      FORMAT(' WARNING (CP-VASP): NESCHEME inner loop at NSTEP= ',I4, &
++         &       ' reached MAX_CPM_SCF= ',I4,' (mu_e= ',F10.6,', TARGETMU= ',F10.6, &
++         &       ', |dmu|= ',F10.6,' >= ',F10.6,').')
++2984      FORMAT(' NOTE (CP-VASP): Stop signal encountered during NESCHEME inner loop at NSTEP= ', &
++         &       I4,' SCF= ',I4,' (N_ele= ',F12.6,', mu_e= ',F10.6,', TARGETMU= ',F10.6,').')
++
++          LAST_CPM_STEP = NSTEP
++          TOTEN_CPM_SOLV = TOTEN
++          TOTEN_CPM_VAC = TOTEN
++          LDO_CPM_VAC_SCF = LSOLOFF .AND. LSOL_CPM_ORIG .AND. (.NOT. INFO%LHARD) .AND. &
++         &    ((NESCHEME >= 1 .AND. NESCHEME <= 3) .OR. &
++         &     ((NESCHEME == 4 .OR. NESCHEME == 5) .AND. DYN%IBRION == 0))
++          IF (LDO_CPM_VAC_SCF) THEN
++            CALL SOL_SET_ACTIVE(.FALSE.)
++            INFO%LPOTOK = .FALSE.
++            MIX%LRESET = .TRUE.
++            CALL ELECTRONIC_OPTIMIZATION
++            IF (INFO%NELMDL < 0) INFO%NELMDL = 0
++            TOTEN_CPM_VAC = TOTEN
++          ELSE IF (LSOLOFF .AND. LSOL_CPM_ORIG) THEN
++            CALL SOL_SET_ACTIVE(.FALSE.)
++          ENDIF
++        ELSE
++          IF (LSOLOFF) THEN
++            CALL SOL_SET_ACTIVE(.FALSE.)
++          ELSE IF (LSOL_CPM_ORIG) THEN
++            CALL SOL_SET_ACTIVE(.TRUE.)
++          ENDIF
++          CALL ELECTRONIC_OPTIMIZATION
++          IF (INFO%NELMDL < 0) INFO%NELMDL = 0
++          IF (.NOT. LSOLOFF) THEN
++            mu_cpm_cur = EFERMI
++            TOTEN_CPM_SOLV = TOTEN
++            TOTEN_CPM_VAC = TOTEN
++          ELSE
++            TOTEN_CPM_VAC = TOTEN
++          ENDIF
++        ENDIF
++      ELSE
++        CALL ELECTRONIC_OPTIMIZATION
++      ENDIF
++!======================= end of cpm modification =====================!
+ 
+       ! possibly orbitals have been updated
+       ! force them to be real again be calling WVREAL_PRECISE
+@@ -4313,6 +4824,14 @@
+               IF (IO%IU0>=0) WRITE(TIU0,*)
+          ENDIF
+ 
++!cpm
++         IF (LCEP) THEN
++           F_CPM_SOLV = TOTEN_CPM_SOLV + (TOTEN - TOTEN_CPM_VAC)
++           GCE = F_CPM_SOLV + (CNNE - INFO%NELECT) * TARGETMU
++           WRITE(17,1111) NSTEP, INFO%NELECT, mu_cpm_cur, TARGETMU, GCE, CAPACITANCE
++           IF (IO%IU0>=0) WRITE(TIU0,1111) NSTEP, INFO%NELECT, mu_cpm_cur, TARGETMU, GCE, CAPACITANCE
++         ENDIF
++
+          IF (M_CONSTRAINED()) CALL WRITE_CONSTRAINED_M(17,.TRUE.)
+ 
+          io_end
+@@ -4479,6 +4998,21 @@
+            IF (IO%IU0>=0) WRITE(TIU0,*)
+         ENDIF
+ 
++!cpm
++        IF (LCEP .AND. (NSTEP == 1 .OR. MOD(NSTEP, NEADJUST) == 0)) THEN
++          F_CPM_SOLV = TOTEN_CPM_SOLV + (TOTEN - TOTEN_CPM_VAC)
++          GCE = F_CPM_SOLV + (CNNE - INFO%NELECT) * TARGETMU
++          IF (NESCHEME == 1 .OR. NESCHEME == 2 .OR. NESCHEME == 3) THEN
++            WRITE(17, 1111) NSTEP, INFO%NELECT, mu_cpm_cur, TARGETMU, GCE, CAPACITANCE
++            IF (IO%IU0>=0) WRITE(TIU0,1111) NSTEP, INFO%NELECT, mu_cpm_cur, TARGETMU, GCE, CAPACITANCE
++          ELSE IF (NESCHEME == 4 .OR. NESCHEME == 5) THEN
++            WRITE(17, 1112) NSTEP, INFO%NELECT, mu_cpm_cur, TARGETMU, GCE, Vne_print
++            IF (IO%IU0>=0) WRITE(TIU0,1112) NSTEP, INFO%NELECT, mu_cpm_cur, TARGETMU, GCE, Vne_print
++          END IF
++        ENDIF
++ 1112 FORMAT('CPM-ion: NSTEP= ',I4,' N_ele= ',F12.6,' mu_e= ',F10.6, &
++     &       ' TARGETMU= ',F10.6,' GCE= ',E14.8,' Vne= ',F12.6)
++
+         IF ((.NOT. LJ_ONLY) .AND. (LDO_AB_INITIO)) THEN
+             WRITE(TIU6,7270) DISMAX
+         END IF         ! LJ_ONLY AND LDO_AB_INITIO
+@@ -4677,10 +5211,19 @@
+                 WRITE(17,*)
+                 IF (IO%IU0>=0) WRITE(TIU0,*)
+         ENDIF
++!cpm
++        IF (LCEP .AND. (DYN%IBRION==1 .OR. DYN%IBRION==2 .OR. DYN%IBRION==3)) THEN
++          F_CPM_SOLV = TOTEN_CPM_SOLV + (TOTEN - TOTEN_CPM_VAC)
++          GCE = F_CPM_SOLV + (CNNE - INFO%NELECT) * TARGETMU
++          WRITE(17,1111) NSTEP, INFO%NELECT, mu_cpm_cur, TARGETMU, GCE, CAPACITANCE
++          IF (IO%IU0>=0) WRITE(TIU0,1111) NSTEP, INFO%NELECT, mu_cpm_cur, TARGETMU, GCE, CAPACITANCE
++        ENDIF
+ 
+         io_end
+  7281 FORMAT(I4,' F= ',E14.8,' E0= ',E14.8,1X,' d E =',E12.6)
+ 77281 FORMAT('  mag=',3F11.4)
++ 1111 FORMAT('CPM-ion: NSTEP= ',I4,' N_ele= ',F12.6,' mu_e= ',F10.6, &
++     &       ' TARGETMU= ',F10.6,' GCE= ',E14.8,' cap= ',F10.6)
+ !-----------------------------------------------------------------------
+ !  set DYN%D2C to forces in cartesian coordinates multiplied by FACT
+ !  FACT is determined from timestep in a way, that a stable timestep
+@@ -4785,7 +5328,7 @@
+ 
+            CALLMPI_C( sum_chain( EACC))
+ 
+-           IF ( LHYPER_NUDGE() .OR. L_const_pot() ) EACC=1E10    ! energy not very accurate, use only force
++           IF ( LHYPER_NUDGE() .OR. L_const_pot() .OR. LCEP ) EACC=1E10    ! energy not very accurate, use only force
+            CALL IONCGR(IFLAG,T_INFO%NIONS,TOTEN,LATT_CUR%A,LATT_CUR%B,DYN%NFREE,DYN%POSION,DYN%POSIOC, &
+                 FACT,DYN%D2C,FACTSI,D2SIF,DYN%D2,DYN%D3,DISMAX,IO%IU6,IO%IU0, &
+                 EACC,DYN%EDIFFG,E1TEST,LSTOP2)
+@@ -4886,11 +5429,30 @@
+ !-----------------------------------------------------------------------
+ ! update number of electrons for constant potential calculation
+ !-----------------------------------------------------------------------
+-        INFO%LSTOP = INFO%LSTOP .AND. check_EFERMI(EFERMI)
+-        CALLMPI_C(and_chain(INFO%LSTOP))
+-        IF (.NOT. INFO%LSTOP .AND. NSTEP < NSW_ACT .AND. .NOT. INFO%LSOFT .AND. .NOT. INFO%LHARD) THEN
+-           CALL update_NELECT(INFO%NELECT, EFERMI)
++        IF (LCEP) THEN
++           IF (DYN%IBRION==1 .OR. DYN%IBRION==2 .OR. DYN%IBRION==3) THEN
++              LCPM_EDIFFG_MET = INFO%LSTOP
++              INFO%LSTOP = INFO%LSTOP .AND. (ABS(TARGETMU - mu_cpm_cur) < FERMICONVERGE)
++              CALLMPI_C(and_chain(INFO%LSTOP))
++              IF (LCPM_EDIFFG_MET .AND. (.NOT. INFO%LSTOP) .AND. &
++             &    (NSTEP >= NSW_ACT .OR. INFO%LSOFT .OR. INFO%LHARD)) THEN
++                 io_begin
++                 IF (IO%IU0>=0) WRITE(TIU0, 2983) NSTEP, mu_cpm_cur, TARGETMU, &
++                &                                 ABS(TARGETMU - mu_cpm_cur), FERMICONVERGE
++                 WRITE(TIU6, 2983) NSTEP, mu_cpm_cur, TARGETMU, &
++                &                  ABS(TARGETMU - mu_cpm_cur), FERMICONVERGE
++                 io_end
++              ENDIF
++           ENDIF
++        ELSE
++           INFO%LSTOP = INFO%LSTOP .AND. check_EFERMI(EFERMI)
++           CALLMPI_C(and_chain(INFO%LSTOP))
++           IF (.NOT. INFO%LSTOP .AND. NSTEP < NSW_ACT .AND. .NOT. INFO%LSOFT .AND. .NOT. INFO%LHARD) THEN
++              CALL update_NELECT(INFO%NELECT, EFERMI)
++           ENDIF
+         ENDIF
++ 2983   FORMAT(' NOTE (CP-VASP): Stopping at NSTEP= ',I4,' with EDIFFG satisfied before mu_e (', &
++       &       F10.6,') reached TARGETMU (',F10.6,', |dmu|= ',F10.6,' >= ',F10.6,').')
+ !-----------------------------------------------------------------------
+         io_begin
+         WRITE(TIU6,130)
+--- reader.F
++++ reader.F
+@@ -27,6 +27,9 @@
+ #ifdef libbeef
+      &       ,LBEEFENS,LBEEFBAS &
+ #endif
++!cpm
++     &       ,TARGETMU,INIT_ECHANGE,ECHANGE_MAX,CAP_MAX,NEADJUST,NESCHEME,FERMICONVERGE, &
++     &        LCEP,LSOLOFF,Vne,Mne,T_eta,M_eta,eta_length,MAX_CPM_SCF &
+      &       )
+ 
+ 
+@@ -96,6 +99,11 @@
+ !-MM- end of addition
+       INTEGER   FFTW_PLAN_EFFORT
+       REAL(q)   MAXDIS
++!cpm
++      REAL(q)   TARGETMU, FERMICONVERGE, INIT_ECHANGE, ECHANGE_MAX, CAP_MAX
++      REAL(q)   Vne, Mne, T_eta, M_eta, Pn_compat, Mn_compat
++      INTEGER   NEADJUST, NESCHEME, eta_length, MAX_CPM_SCF, IERR_COMPAT
++      LOGICAL   LCEP, LSOLOFF
+ 
+       CALL OPEN_INCAR_IF_FOUND(IU5, LOPEN)
+ 
+@@ -1021,6 +1029,65 @@
+ ! read EWALD_CUTOFF, the outer bound for the spline function used in FEWALD (ewald_params%max_argument)
+       CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'EWALD_CUTOFF', EWALD_CUTOFF, IERR, WRITEXMLINCAR)
+ 
++!cpm
++      TARGETMU = -4.6_q
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'TARGETMU', TARGETMU, IERR, WRITEXMLINCAR)
++
++      INIT_ECHANGE = 0.1_q
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'INIT_ECHANGE', INIT_ECHANGE, IERR, WRITEXMLINCAR)
++
++      ECHANGE_MAX = 0.0_q
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'ECHANGE_MAX', ECHANGE_MAX, IERR, WRITEXMLINCAR)
++
++      CAP_MAX = 2.0_q
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'CAP_MAX', CAP_MAX, IERR, WRITEXMLINCAR)
++
++      FERMICONVERGE = 0.05_q
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'FERMICONVERGE', FERMICONVERGE, IERR, WRITEXMLINCAR)
++
++      LCEP = .FALSE.
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'LCEP', LCEP, IERR, WRITEXMLINCAR)
++
++      LSOLOFF = (IBRION == 0 .AND. LCEP)
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'LSOLOFF', LSOLOFF, IERR, WRITEXMLINCAR)
++
++      NEADJUST = 1
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'NEADJUST', NEADJUST, IERR, WRITEXMLINCAR)
++      IF (NEADJUST < 1) NEADJUST = 1
++
++      NESCHEME = 1
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'NESCHEME', NESCHEME, IERR, WRITEXMLINCAR)
++
++      MAX_CPM_SCF = 50
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'MAX_CPM_SCF', MAX_CPM_SCF, IERR, WRITEXMLINCAR)
++      IF (MAX_CPM_SCF < 1) MAX_CPM_SCF = 1
++
++      Mne = 660.74_q
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'MNE', Mne, IERR, WRITEXMLINCAR)
++      IF (IERR /= 0) THEN
++         Mn_compat = 10.0_q
++         CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'MN', Mn_compat, IERR_COMPAT, WRITEXMLINCAR)
++         IF (IERR_COMPAT == 0) Mne = Mn_compat
++      ENDIF
++
++      Vne = 0.0_q
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'VNE', Vne, IERR, WRITEXMLINCAR)
++      IF (IERR /= 0) THEN
++         Pn_compat = 0.0_q
++         CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'PN', Pn_compat, IERR_COMPAT, WRITEXMLINCAR)
++         IF (IERR_COMPAT == 0 .AND. ABS(Mne) > 1.0E-12_q) Vne = Pn_compat / Mne
++      ENDIF
++
++      T_eta = TEBEG
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'T_ETA', T_eta, IERR, WRITEXMLINCAR)
++
++      M_eta = BOLKEV * T_eta * 81.27_q
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'M_ETA', M_eta, IERR, WRITEXMLINCAR)
++
++      eta_length = 1
++      CALL PROCESS_INCAR(LOPEN, IU0, IU5, 'ETA_LENGTH', eta_length, IERR, WRITEXMLINCAR)
++      IF (eta_length < 1) eta_length = 1
++
+ #ifdef libbeef
+ ! read in flag LBEEFENS
+       LBEEFENS=.FALSE.
+--- solvation.F
++++ solvation.F
+@@ -1094,7 +1094,7 @@
+  PRIVATE
+ 
+  PUBLIC :: LPCM_solver, SET_SOL_WRITE_LPCM
+- PUBLIC :: LPCM_READER, LPCM_INIT, LPCM_WRITER, XML_WRITE_LPCM
++ PUBLIC :: LPCM_READER, LPCM_INIT, LPCM_WRITER, XML_WRITE_LPCM, LPCM_HAS_IONS
+ 
+  SAVE
+ 
+@@ -1454,6 +1454,10 @@
+  LWRITE = .TRUE.
+ END SUBROUTINE SET_SOL_WRITE_LPCM
+ 
++PURE LOGICAL FUNCTION LPCM_HAS_IONS()
++ LPCM_HAS_IONS = LION
++END FUNCTION LPCM_HAS_IONS
++
+ 
+ END MODULE solvation_lpcm
+ 
+@@ -1479,7 +1483,7 @@
+  PRIVATE
+ 
+  PUBLIC :: NLPCM_solver, SET_SOL_WRITE_NLPCM, qion_max
+- PUBLIC :: NLPCM_READER, NLPCM_INIT, NLPCM_WRITER, XML_WRITE_NLPCM
++ PUBLIC :: NLPCM_READER, NLPCM_INIT, NLPCM_WRITER, XML_WRITE_NLPCM, NLPCM_HAS_IONS
+ 
+  SAVE
+ 
+@@ -2829,6 +2833,10 @@
+  LWRITE = .TRUE.
+ END SUBROUTINE SET_SOL_WRITE_NLPCM
+ 
++PURE LOGICAL FUNCTION NLPCM_HAS_IONS()
++ NLPCM_HAS_IONS = LION
++END FUNCTION NLPCM_HAS_IONS
++
+ 
+ END MODULE solvation_nlpcm
+ 
+@@ -2875,6 +2883,8 @@
+  PUBLIC :: SOL_READER, SOL_INIT, SOL_WRITER, XML_WRITE_SOL, LDO_SOL
+  PUBLIC :: SOL_VCORRECTION, SET_RMS_SCF, SET_SOL_WRITE, update_NELECT, check_EFERMI, L_const_pot
+  PUBLIC :: Ecorr_sol, V_corr, n_solv
++ !cpm
++ PUBLIC :: SOL_SET_ACTIVE, SOL_DISABLE_CONST_POT, SOL_IS_ENABLED, SOL_HAS_IONS
+ 
+  SAVE
+ 
+@@ -3385,6 +3395,54 @@
+ END SUBROUTINE SET_SOL_WRITE
+ 
+ 
++!******************** CP-VASP COUPLING HELPERS *************************
++!
++! Runtime helpers used by CP-VASP (LCEP = .TRUE.) for Flash Solvation
++! (LSOLOFF), potential-reference validation, and clean disengagement of
++! VASPsol++'s built-in EFERMI_ref controller when CP-VASP controls NELECT.
++!
++!***********************************************************************
++SUBROUTINE SOL_SET_ACTIVE(LACTIVE)
++ LOGICAL, INTENT(IN) :: LACTIVE
++ IF (.NOT.LSOL) RETURN
++ IF (LACTIVE) THEN
++   LDO_SOL = LSOL_SCF
++   rms_SCF = 0._q
++ ELSE
++   LDO_SOL = .FALSE.
++   Ecorr_sol = 0._q
++   IF (ALLOCATED(V_corr)) V_corr = (0._q, 0._q)
++   IF (ALLOCATED(n_solv)) n_solv = (0._q, 0._q)
++ ENDIF
++END SUBROUTINE SOL_SET_ACTIVE
++
++SUBROUTINE SOL_DISABLE_CONST_POT(IU0_IN, IU6_IN)
++ INTEGER, INTENT(IN) :: IU0_IN, IU6_IN
++ IF (EFERMI_ref < 0._q) THEN
++   IF (IU0_IN >= 0) WRITE(IU0_IN,*) &
++     'WARNING (CP-VASP): Both LCEP=.TRUE. and EFERMI_REF<0 were set; disabling EFERMI_REF in favor of CP-VASP TARGETMU.'
++   IF (IU6_IN >= 0) WRITE(IU6_IN,*) &
++     'WARNING (CP-VASP): Both LCEP=.TRUE. and EFERMI_REF<0 were set; disabling EFERMI_REF in favor of CP-VASP TARGETMU.'
++   EFERMI_ref = 0._q
++ ENDIF
++END SUBROUTINE SOL_DISABLE_CONST_POT
++
++PURE LOGICAL FUNCTION SOL_IS_ENABLED()
++ SOL_IS_ENABLED = LSOL
++END FUNCTION SOL_IS_ENABLED
++
++PURE LOGICAL FUNCTION SOL_HAS_IONS()
++ SELECT CASE (ISOL)
++   CASE (1)
++      SOL_HAS_IONS = LPCM_HAS_IONS()
++   CASE (2)
++      SOL_HAS_IONS = NLPCM_HAS_IONS()
++   CASE DEFAULT
++      SOL_HAS_IONS = .FALSE.
++ END SELECT
++END FUNCTION SOL_HAS_IONS
++
++
+ 
+ 
+ 

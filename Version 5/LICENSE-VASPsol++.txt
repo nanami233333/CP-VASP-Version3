@@ -1,0 +1,39 @@
+Copyright 2013-2015 Kiran Mathew and Richard Hennig
+Copyright 2021-2024 Craig Plaisance, Samintha Islam, Fatemeh Khezeli, and Stefan Ringe (VASPsol++)
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+----------------------------------------------------------------------
+Apache License 2.0 Section 4(b) Notice of Modifications:
+Adapted from upstream open-source VASPsol++ (https://github.com/VASPsol/VASPsol /
+https://gitlab.com/cplaisance/vaspsol_pp.git) for VASP 6.6.1 and Constant-Potential
+VASP (CP-VASP Version 5) compatibility:
+  1. Fixed heap buffer overflow on RWORK in SOL_VCORRECTION when unpacking RGRID
+     DENCOR in complex builds (vasp_ncl, #ifndef realmode) by routing RL_ADD
+     through COMPLEX(q) CWORK + UNPACK_C2R.
+  2. Fixed vasp_std / vasp_gam (#ifdef realmode) explicit-interface compilation
+     error in WRITE_TO_FILE_RL when calling MODULE fileio::OUTPOT with RGRID.
+  3. Migrated SOL_READER, LPCM_READER, and NLPCM_READER INCAR parsing from raw
+     OPEN/RDATAB calls to VASP 6.6.1 reader_tags (OPEN_INCAR_IF_FOUND /
+     PROCESS_INCAR / CLOSE_INCAR_IF_FOUND) for full in-memory INCAR_F,
+     UNUSED_INCAR_TAGS, vasprun.xml, and HDF5 (vaspin.h5 / vaspout.h5) support,
+     and fixed capacitance_init type flag ('I' -> REAL(q) 'F').
+  4. Removed Intel-only USE IFCORE, verbose #define debugsol default, and
+     recursive #define ABORT macro; replaced bare error STOP calls with MPI-safe
+     VASP 6.6.1 vtutor%error calls; promoted internal ELEMENTAL FUNCTION F_floc
+     to module scope in MODULE solvation_nlpcm for Fortran 2003/2008 compliance
+     across gfortran, ifort/ifx, nvfortran, and crayftn; fixed PURE FUNCTION
+     L_const_pot() syntax, LSOL guard in SET_SOL_WRITE, LRESET handling and
+     explicit deallocation in SET_RMS_SCF / SOL_VCORRECTION / fzero_vec.
+  5. Added CP-VASP Flash-Solvation & coupling helpers in Version 5/solvation.F
+     (SOL_SET_ACTIVE, SOL_DISABLE_CONST_POT, SOL_IS_ENABLED, SOL_HAS_IONS).
